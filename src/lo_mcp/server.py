@@ -1,8 +1,89 @@
+from typing import Annotated, Any, Literal
+
 from mcp.server.fastmcp import FastMCP
+from pydantic import Field
 
 from . import http_client as lo
+from .markdown import to_blocks
 
-mcp = FastMCP("lo-mcp")
+mcp = FastMCP(
+    "lo-mcp",
+    instructions="""Drives LibreOffice Writer documents through native Writer features (UNO API).
+
+Workflow: list_documents (or doc_id="active" for the document the user is looking at)
+-> inspect with get_text / get_paragraph_format / find_text / get_text_format
+-> change with format_text, format_paragraph, set_list / modify_list / remove_list,
+insert_content / insert_markdown. Every change is one undoable step in Writer.
+
+Rules of thumb:
+- Never type list markers ("- ", "1. ", "•") into the text: use set_list or list blocks.
+- Never retype a paragraph to change its formatting: target the existing text.
+- If a search is ambiguous, nothing is changed and the matches come back numbered;
+  call again with occurrence=<n> (or "all").
+- Style names may be given as shown in the user's UI language or as LibreOffice's
+  internal English names; get_styles lists both.
+""",
+)
+
+# --------------------------------------------------------------------------
+# shared parameter types
+# --------------------------------------------------------------------------
+
+DocId = Annotated[
+    str,
+    Field(description='doc_id from list_documents/create_document/open_document, or "active" for the document focused in LibreOffice.'),
+]
+Search = Annotated[
+    str | None,
+    Field(description="Target: text to find (literal unless regex=true). Case-sensitive unless match_case=false."),
+]
+Occurrence = Annotated[
+    int | Literal["all"] | None,
+    Field(
+        description=(
+            "Which match of `search` to use: 1-based number (negative counts from the end) or \"all\". "
+            "Leave unset first: if several places match, nothing is changed and the numbered matches "
+            "(with context and paragraph_index) are returned so you can choose."
+        )
+    ),
+]
+Regex = Annotated[bool, Field(description="Treat `search` as an ICU regular expression.")]
+MatchCase = Annotated[bool, Field(description="Case-sensitive search (default true).")]
+WholeWords = Annotated[bool, Field(description="Match whole words only.")]
+Selection = Annotated[
+    bool,
+    Field(description="Target: the text currently selected by the user in the LibreOffice window (instead of search)."),
+]
+ParagraphIndex = Annotated[
+    int | None,
+    Field(description="Target: 0-based body paragraph index (tables excluded; negative counts from the end), as reported by get_paragraph_format / find_text."),
+]
+ParagraphEnd = Annotated[
+    int | None,
+    Field(description="With paragraph_index: last paragraph (inclusive) of a range."),
+]
+Length = Annotated[
+    float | str | None,
+    Field(description="Number in cm, or a string with unit: '1.5cm', '12pt', '10mm', '0.5in'."),
+]
+
+
+def _args(**kwargs: Any) -> dict:
+    """Drop unset (None) arguments; False is meaningful and is kept."""
+    return {k: v for k, v in kwargs.items() if v is not None}
+
+
+def _target(search, occurrence, regex, match_case, whole_words, selection, paragraph_index, paragraph_end) -> dict:
+    return _args(
+        search=search,
+        occurrence=occurrence,
+        regex=regex or None,
+        match_case=None if match_case else False,
+        whole_words=whole_words or None,
+        selection=selection or None,
+        paragraph_index=paragraph_index,
+        paragraph_end=paragraph_end,
+    )
 
 
 @mcp.tool()
@@ -28,18 +109,31 @@ def create_document() -> dict:
 
 @mcp.tool()
 def open_document(path: str) -> dict:
-    """Open an existing document from disk. Returns a doc_id."""
+    """Open an existing document from disk. Returns a doc_id.
+
+    If the file is already open in LibreOffice (through lo-mcp or by hand in
+    the GUI), that document is reused and brought to front instead of being
+    loaded again; the result then has reused=True and the existing doc_id.
+    """
     return lo.call("open_document", {"path": path})
 
 
 @mcp.tool()
 def list_documents() -> dict:
-    """List documents currently open via lo-mcp, with their doc_id and modified state."""
+    """List all Writer documents open in LibreOffice, including ones opened by hand in the GUI.
+
+    Each entry has doc_id, title (as shown in the window, e.g. "Untitled 1"
+    for a never-saved document), url and path (empty/None if unsaved),
+    modified, and active (True for the document currently focused in the
+    LibreOffice UI). Documents not yet known to lo-mcp get a doc_id here;
+    known ones keep theirs. Documents closed in the GUI drop off the list.
+    Call this to get a doc_id for a document the user opened themselves.
+    """
     return lo.call("list_documents")
 
 
 @mcp.tool()
-def get_text(doc_id: str) -> dict:
+def get_text(doc_id: DocId) -> dict:
     """Read the full text content of a Writer document."""
     return lo.call("get_text", {"doc_id": doc_id})
 
@@ -66,8 +160,11 @@ def insert_text(
     being inserted. style is a paragraph style name (e.g. "Heading 1",
     "Title") applied to the paragraph the text lands in; char_style is a
     character style name (e.g. "Emphasis", "Strong Emphasis") applied to
-    just the inserted run. Use list_styles to see what's actually available
-    in a given document rather than guessing names.
+    just the inserted run. Style names may be internal (English) or as shown
+    in the user's UI language; use get_styles to see what's available.
+
+    For anything richer (several paragraphs, mixed formatting, lists) use
+    insert_content or insert_markdown instead of several insert_text calls.
     """
     return lo.call(
         "insert_text",
@@ -112,7 +209,7 @@ def get_paragraph_style(doc_id: str, paragraph_index: int | None = None) -> dict
 
 @mcp.tool()
 def list_styles(doc_id: str, family: str = "ParagraphStyles") -> dict:
-    """List style names available in a document for a given style family.
+    """List internal style names of one family (kept for compatibility; prefer get_styles).
 
     family is one of "ParagraphStyles" (default), "CharacterStyles",
     "PageStyles", "FrameStyles", "NumberingStyles". Use this before calling
@@ -180,6 +277,429 @@ def export_document(doc_id: str, path: str, format: str | None = None) -> dict:
 def close_document(doc_id: str, force: bool = False) -> dict:
     """Close a document. Refuses if there are unsaved changes unless force=True."""
     return lo.call("close_document", {"doc_id": doc_id, "force": force})
+
+
+# --------------------------------------------------------------------------
+# finding and selecting text
+# --------------------------------------------------------------------------
+
+
+@mcp.tool()
+def find_text(
+    doc_id: DocId,
+    search: str,
+    regex: Regex = False,
+    match_case: MatchCase = True,
+    whole_words: WholeWords = False,
+    limit: int = 50,
+) -> dict:
+    """Find all occurrences of text without changing anything.
+
+    Returns numbered matches (occurrence, text, context with the match in
+    [[...]], paragraph_index or table/cell). Use it to pick the `occurrence`
+    for format_text and the other targeted tools.
+    """
+    return lo.call("find_text", _args(doc_id=doc_id, search=search, regex=regex or None,
+                                      match_case=None if match_case else False,
+                                      whole_words=whole_words or None, limit=limit))
+
+
+@mcp.tool()
+def select_text(
+    doc_id: DocId,
+    search: Search = None,
+    occurrence: Occurrence = None,
+    regex: Regex = False,
+    match_case: MatchCase = True,
+    whole_words: WholeWords = False,
+    paragraph_index: ParagraphIndex = None,
+    paragraph_end: ParagraphEnd = None,
+) -> dict:
+    """Select text in the LibreOffice window (shows the user what you mean, or sets up selection=true calls)."""
+    return lo.call("select_text", {"doc_id": doc_id, **_target(
+        search, occurrence, regex, match_case, whole_words, False, paragraph_index, paragraph_end)})
+
+
+# --------------------------------------------------------------------------
+# character formatting
+# --------------------------------------------------------------------------
+
+
+@mcp.tool()
+def format_text(
+    doc_id: DocId,
+    search: Search = None,
+    occurrence: Occurrence = None,
+    regex: Regex = False,
+    match_case: MatchCase = True,
+    whole_words: WholeWords = False,
+    selection: Selection = False,
+    paragraph_index: ParagraphIndex = None,
+    paragraph_end: ParagraphEnd = None,
+    bold: bool | None = None,
+    italic: bool | None = None,
+    underline: Annotated[bool | Literal["single", "double", "dotted", "dash", "wave", "bold", "none"] | None,
+                         Field(description="true/false or an underline style.")] = None,
+    strikethrough: Annotated[bool | Literal["single", "double", "bold", "slash", "x", "none"] | None,
+                             Field(description="true/false or a strikethrough style.")] = None,
+    color: Annotated[str | None, Field(description="Text colour: '#RRGGBB', '#RGB', a basic name ('red'), or 'auto' to remove the direct colour.")] = None,
+    highlight: Annotated[str | None, Field(description="Highlight (background) colour, or 'none' to remove it.")] = None,
+    font_name: Annotated[str | None, Field(description="Font family, e.g. 'Liberation Sans'.")] = None,
+    font_size: Annotated[float | None, Field(description="Font size in points.")] = None,
+    position: Annotated[Literal["normal", "superscript", "subscript"] | None, Field(description="Superscript/subscript, or normal to undo them.")] = None,
+    hyperlink: Annotated[str | None, Field(description="URL to link the text to; '' removes the link (the text stays). Linked text is displayed with Writer's 'Internet Link' character style, which overrides direct underline/colour.")] = None,
+    char_style: Annotated[str | None, Field(description="Character style (internal or UI-language name, see get_styles); 'none' removes it.")] = None,
+    clear_direct_formatting: Annotated[bool, Field(description="First remove direct character formatting (like Format > Clear Direct Formatting); links and character styles are kept. Other arguments are applied afterwards.")] = False,
+) -> dict:
+    """Change character formatting of EXISTING text, in place (one undo step).
+
+    Choose exactly one target: search (+ occurrence), selection=true (the
+    user's selection in LibreOffice) or paragraph_index (+ paragraph_end) for
+    whole paragraphs. Only the attributes you pass change; everything else
+    (including other formatting of the same text) is preserved. bold=false,
+    italic=false etc. explicitly turn an attribute off.
+
+    If search matches several places and occurrence is unset, nothing is
+    changed: the result has applied=false, ambiguous=true and numbered
+    matches with context — call again with the right occurrence (or "all").
+    Don't retype text to format it, and don't use this to make lists
+    (use set_list).
+    """
+    return lo.call("format_text", {
+        "doc_id": doc_id,
+        **_target(search, occurrence, regex, match_case, whole_words, selection, paragraph_index, paragraph_end),
+        **_args(bold=bold, italic=italic, underline=underline, strikethrough=strikethrough, color=color,
+                highlight=highlight, font_name=font_name, font_size=font_size, position=position,
+                hyperlink=hyperlink, char_style=char_style,
+                clear_direct_formatting=clear_direct_formatting or None),
+    })
+
+
+@mcp.tool()
+def get_text_format(
+    doc_id: DocId,
+    search: Search = None,
+    occurrence: Occurrence = None,
+    regex: Regex = False,
+    match_case: MatchCase = True,
+    whole_words: WholeWords = False,
+    selection: Selection = False,
+    paragraph_index: ParagraphIndex = None,
+    paragraph_end: ParagraphEnd = None,
+    limit: int = 20,
+) -> dict:
+    """Read the character formatting of text: bold, italic, underline, strikethrough,
+    color, highlight, font_name, font_size, position, hyperlink, char_style.
+
+    Same targets as format_text, except that an ambiguous search returns every
+    match. Each range comes back as `runs` of identically formatted text
+    (`paragraph` is the 0-based paragraph within the range); `format` is set
+    when the whole range is formatted uniformly.
+    """
+    return lo.call("get_text_format", {
+        "doc_id": doc_id, "limit": limit,
+        **_target(search, occurrence, regex, match_case, whole_words, selection, paragraph_index, paragraph_end),
+    })
+
+
+# --------------------------------------------------------------------------
+# paragraph formatting
+# --------------------------------------------------------------------------
+
+
+@mcp.tool()
+def format_paragraph(
+    doc_id: DocId,
+    search: Search = None,
+    occurrence: Occurrence = None,
+    regex: Regex = False,
+    match_case: MatchCase = True,
+    whole_words: WholeWords = False,
+    selection: Selection = False,
+    paragraph_index: ParagraphIndex = None,
+    paragraph_end: ParagraphEnd = None,
+    style: Annotated[str | None, Field(description="Paragraph style (internal or UI-language name, e.g. 'Heading 2' / 'Titolo 2').")] = None,
+    alignment: Literal["left", "center", "right", "justify"] | None = None,
+    indent_left: Length = None,
+    indent_right: Length = None,
+    first_line_indent: Annotated[float | str | None, Field(description="First-line indent (negative = hanging). Number in cm or string with unit.")] = None,
+    space_before: Length = None,
+    space_after: Length = None,
+    line_spacing: Annotated[float | str | None, Field(description="Multiplier (1, 1.15, 1.5, 2), 'single', 'double', '150%', or 'exact 14pt' / 'at_least 12pt' / 'leading 2pt'.")] = None,
+    page_break: Annotated[Literal["before", "after", "none"] | None, Field(description="Page break before/after the paragraph, or none to remove one.")] = None,
+    page_style: Annotated[str | None, Field(description="Start a new page with this page style before the paragraph.")] = None,
+    clear_direct_formatting: Annotated[bool, Field(description="First remove direct paragraph formatting (alignment, indents, spacing...) so the paragraph style shows; style, list and page breaks are kept.")] = False,
+) -> dict:
+    """Change formatting of whole paragraphs (one undo step).
+
+    Targets: paragraph_index (+ paragraph_end), search (the paragraphs
+    containing the matches; ambiguity handled as in format_text), or
+    selection=true (paragraphs touched by the user's selection or caret).
+    Only what you pass changes. Lengths are cm unless a unit is given.
+    The paragraph style itself is never modified — only which style the
+    paragraphs use. For headings use style "Heading N".
+    """
+    return lo.call("format_paragraph", {
+        "doc_id": doc_id,
+        **_target(search, occurrence, regex, match_case, whole_words, selection, paragraph_index, paragraph_end),
+        **_args(style=style, alignment=alignment, indent_left=indent_left, indent_right=indent_right,
+                first_line_indent=first_line_indent, space_before=space_before, space_after=space_after,
+                line_spacing=line_spacing, page_break=page_break, page_style=page_style,
+                clear_direct_formatting=clear_direct_formatting or None),
+    })
+
+
+@mcp.tool()
+def get_paragraph_format(
+    doc_id: DocId,
+    search: Search = None,
+    occurrence: Occurrence = None,
+    regex: Regex = False,
+    match_case: MatchCase = True,
+    whole_words: WholeWords = False,
+    selection: Selection = False,
+    paragraph_index: ParagraphIndex = None,
+    paragraph_end: ParagraphEnd = None,
+    limit: int = 200,
+) -> dict:
+    """Describe paragraphs: index, text, style (internal + display name), alignment,
+    indents/spacing (cm), line_spacing, page_break, outline_level for headings,
+    and `list` (null, or level, label as displayed e.g. "2.", list_style,
+    kind, number_format, list_id, restart, indent, hanging).
+
+    With no target it lists every body paragraph — the best way to get an
+    overview of a document's structure and the paragraph_index values the
+    other tools take.
+    """
+    return lo.call("get_paragraph_format", {
+        "doc_id": doc_id, "limit": limit,
+        **_target(search, occurrence, regex, match_case, whole_words, selection, paragraph_index, paragraph_end),
+    })
+
+
+# --------------------------------------------------------------------------
+# lists
+# --------------------------------------------------------------------------
+
+ListLevel = Annotated[int | None, Field(description="List level, 0 = top level (up to 9).")]
+NumberFormat = Annotated[Literal["1", "a", "A", "i", "I"] | None, Field(description="Numbering: 1 2 3, a b c, A B C, i ii iii, I II III.")]
+
+
+@mcp.tool()
+def set_list(
+    doc_id: DocId,
+    search: Search = None,
+    occurrence: Occurrence = None,
+    regex: Regex = False,
+    match_case: MatchCase = True,
+    whole_words: WholeWords = False,
+    selection: Selection = False,
+    paragraph_index: ParagraphIndex = None,
+    paragraph_end: ParagraphEnd = None,
+    kind: Annotated[Literal["bullet", "number"] | None, Field(description="Create a new bulleted or numbered list with direct list formatting (like Writer's toolbar buttons).")] = None,
+    number_format: NumberFormat = None,
+    bullet_char: Annotated[str | None, Field(description="Bullet character for kind='bullet' (default •, ◦, ▪ by level).")] = None,
+    list_style: Annotated[str | None, Field(description="Use a list style already in the document (internal or UI name, see get_styles family 'list').")] = None,
+    continue_previous: Annotated[bool, Field(description="Join the nearest earlier list so numbering continues from it.")] = False,
+    level: ListLevel = None,
+    start_value: Annotated[int | None, Field(description="Start numbering at this number.")] = None,
+) -> dict:
+    """Turn existing paragraphs into a native Writer list (or change which list they belong to).
+
+    Give exactly one of kind, list_style or continue_previous. A new list
+    (kind or list_style) starts its own numbering; continue_previous carries
+    on from the closest list above. Uses the paragraphs' NumberingRules /
+    NumberingStyleName / NumberingLevel — the text is not touched, so never
+    add "1." or "-" to it yourself. Returns each paragraph's level and
+    displayed label. To add new list items, use insert_content or
+    insert_markdown.
+    """
+    return lo.call("set_list", {
+        "doc_id": doc_id,
+        **_target(search, occurrence, regex, match_case, whole_words, selection, paragraph_index, paragraph_end),
+        **_args(kind=kind, number_format=number_format, bullet_char=bullet_char, list_style=list_style,
+                continue_previous=continue_previous or None, level=level, start_value=start_value),
+    })
+
+
+@mcp.tool()
+def modify_list(
+    doc_id: DocId,
+    search: Search = None,
+    occurrence: Occurrence = None,
+    regex: Regex = False,
+    match_case: MatchCase = True,
+    whole_words: WholeWords = False,
+    selection: Selection = False,
+    paragraph_index: ParagraphIndex = None,
+    paragraph_end: ParagraphEnd = None,
+    level: ListLevel = None,
+    level_delta: Annotated[int | None, Field(description="Demote (+1, like Tab) or promote (-1, like Shift+Tab) items.")] = None,
+    restart: Annotated[bool | None, Field(description="true: numbering restarts at the first targeted item; false: stop restarting there.")] = None,
+    start_value: Annotated[int | None, Field(description="Restart numbering at the first targeted item with this number.")] = None,
+    continue_previous: Annotated[bool, Field(description="Make the targeted items continue the numbering of the nearest earlier list.")] = False,
+    kind: Annotated[Literal["bullet", "number"] | None, Field(description="Switch the list level (rule_level) to bullets or numbers.")] = None,
+    number_format: NumberFormat = None,
+    bullet_char: Annotated[str | None, Field(description="New bullet character for the level.")] = None,
+    indent: Annotated[float | str | None, Field(description="Where the item text starts for the level (cm or string with unit).")] = None,
+    hanging: Annotated[float | str | None, Field(description="Room for the bullet/number before the text (cm or string with unit).")] = None,
+    rule_level: Annotated[int | None, Field(description="Level whose numbering/indent kind, number_format, bullet_char, indent and hanging change (default: the first targeted item's level).")] = None,
+    modify_style: Annotated[bool, Field(description="Required to change numbering/indents when the list uses a list STYLE: that changes the style for every list using it. Only set it if the user asked for that.")] = False,
+) -> dict:
+    """Change existing list items: level, restart/continue numbering, numbering format, bullets, indents.
+
+    Level changes and restart/continue affect only the targeted items.
+    kind/number_format/bullet_char/indent/hanging change one level of the
+    list's numbering rules, i.e. every item of that list at that level. For
+    a list with direct formatting that's just that list; for a list that
+    uses a list style it would alter the style document-wide, so it is
+    refused unless modify_style=true.
+    """
+    return lo.call("modify_list", {
+        "doc_id": doc_id,
+        **_target(search, occurrence, regex, match_case, whole_words, selection, paragraph_index, paragraph_end),
+        **_args(level=level, level_delta=level_delta, restart=restart, start_value=start_value,
+                continue_previous=continue_previous or None, kind=kind, number_format=number_format,
+                bullet_char=bullet_char, indent=indent, hanging=hanging, rule_level=rule_level,
+                modify_style=modify_style or None),
+    })
+
+
+@mcp.tool()
+def remove_list(
+    doc_id: DocId,
+    search: Search = None,
+    occurrence: Occurrence = None,
+    regex: Regex = False,
+    match_case: MatchCase = True,
+    whole_words: WholeWords = False,
+    selection: Selection = False,
+    paragraph_index: ParagraphIndex = None,
+    paragraph_end: ParagraphEnd = None,
+) -> dict:
+    """Turn list items back into normal paragraphs (text and paragraph style unchanged).
+
+    Removing items from the middle splits the list; the items after keep
+    their numbering sequence. Non-list paragraphs in the target are ignored.
+    """
+    return lo.call("remove_list", {
+        "doc_id": doc_id,
+        **_target(search, occurrence, regex, match_case, whole_words, selection, paragraph_index, paragraph_end),
+    })
+
+
+# --------------------------------------------------------------------------
+# styles
+# --------------------------------------------------------------------------
+
+
+@mcp.tool()
+def get_styles(
+    doc_id: DocId,
+    families: Annotated[list[Literal["paragraph", "character", "page", "list"]] | None,
+                        Field(description="Which families to return (default: all four).")] = None,
+    used_only: Annotated[bool, Field(description="Only styles actually used in the document.")] = False,
+) -> dict:
+    """List the styles available in a document, grouped as paragraph, character, page and list styles.
+
+    Each style has `name` (LibreOffice's internal name, identical in every
+    UI language) and `display_name` (what the user sees, e.g. "Titolo 1" in
+    Italian), plus in_use, user_defined, parent, and for paragraph styles
+    category/outline_level. Every tool accepts either name; prefer
+    display_name when talking to the user. Hidden styles are omitted.
+    """
+    return lo.call("get_styles", _args(doc_id=doc_id, families=families, used_only=used_only or None))
+
+
+# --------------------------------------------------------------------------
+# structured insertion
+# --------------------------------------------------------------------------
+
+Blocks = Annotated[
+    list[dict[str, Any] | str],
+    Field(description="Content blocks; see the tool description for the schema."),
+]
+AfterParagraph = Annotated[int | None, Field(description="Insert after this paragraph (0-based) instead of at the end.")]
+BeforeParagraph = Annotated[int | None, Field(description="Insert before this paragraph (0-based) instead of at the end.")]
+
+
+@mcp.tool()
+def insert_content(
+    doc_id: DocId,
+    blocks: Blocks,
+    after_paragraph: AfterParagraph = None,
+    before_paragraph: BeforeParagraph = None,
+) -> dict:
+    """Insert structured content as native Writer paragraphs, headings and lists (one undo step).
+
+    Inserted at the end of the document unless after_paragraph/before_paragraph
+    is given. Blocks (a plain string is a paragraph):
+      {"type":"paragraph", "text"|"runs", "style"?, "alignment"?, "indent_left"?,
+       "indent_right"?, "first_line_indent"?, "space_before"?, "space_after"?, "line_spacing"?}
+      {"type":"heading", "level":1-10, "text"|"runs", ...same paragraph settings}
+      {"type":"quote", "text"|"runs"}                 -> "Quotations" style
+      {"type":"code", "text":"multi\nline"}           -> "Preformatted Text", one paragraph per line
+      {"type":"list", "kind":"bullet"|"number", "number_format"?, "list_style"?,
+       "continue_previous"?, "start_value"?, "style"?,
+       "items":[ "text" | {"text"|"runs", "level"?, "kind"?, "number_format"?, "items"?: [...nested]} ]}
+      {"type":"horizontal_rule"}, {"type":"page_break"}  (page break before the next block)
+    runs: [ "plain" | {"text", "bold"?, "italic"?, "underline"?, "strikethrough"?, "color"?,
+            "highlight"?, "font_name"?, "font_size"?, "position"?, "hyperlink"?, "char_style"?,
+            "code"?: true (Source Text style)} ]
+    "\n" inside text is a line break within the paragraph; use separate
+    blocks for separate paragraphs. Lists are real Writer lists (nested
+    "items" go one level deeper) — never put "-" or "1." in item text.
+    Everything is validated before anything is written. Returns
+    paragraph_range, the indexes of the new paragraphs.
+    """
+    return lo.call("insert_content", _args(doc_id=doc_id, blocks=blocks,
+                                           after_paragraph=after_paragraph, before_paragraph=before_paragraph))
+
+
+@mcp.tool()
+def insert_markdown(
+    doc_id: DocId,
+    markdown: str,
+    after_paragraph: AfterParagraph = None,
+    before_paragraph: BeforeParagraph = None,
+) -> dict:
+    """Insert Markdown as native Writer formatting — no Markdown markers end up in the document.
+
+    Supported: # headings (and === / --- underlines), paragraphs, **bold**,
+    *italic*, ***both***, ~~strike~~, <u>underline</u>, `code`, [links](url),
+    <https://autolinks>, ^super^, ~sub~, hard line breaks (two trailing
+    spaces or a backslash), - * + bullet and 1. numbered lists (nested by
+    indentation, start number kept), > quotes, ``` fenced code, --- rules,
+    and a line with \\pagebreak for a page break. Tables and images are not
+    converted (they stay as plain text). One undo step. Use insert_content
+    when you need styles, colours, fonts or other settings Markdown can't express.
+    """
+    blocks = to_blocks(markdown)
+    if not blocks:
+        raise ValueError("the markdown contains no content")
+    result = lo.call("insert_content", _args(doc_id=doc_id, blocks=blocks,
+                                             after_paragraph=after_paragraph, before_paragraph=before_paragraph))
+    result["block_count"] = len(blocks)
+    return result
+
+
+
+@mcp.tool()
+def undo(doc_id: DocId, steps: int = 1) -> dict:
+    """Undo the last change(s) in a document, exactly like Edit > Undo in Writer.
+
+    Each lo-mcp editing tool call is a single undo step (named "lo-mcp: ..."),
+    so steps=1 reverts one whole tool call. Returns the titles undone and
+    what would be undone next. Edits the user made by hand are on the same
+    undo stack — check `undone` and next_undo before undoing more.
+    """
+    return lo.call("undo", {"doc_id": doc_id, "steps": steps})
+
+
+@mcp.tool()
+def redo(doc_id: DocId, steps: int = 1) -> dict:
+    """Redo changes previously reverted with undo (Edit > Redo)."""
+    return lo.call("redo", {"doc_id": doc_id, "steps": steps})
 
 
 def main():
