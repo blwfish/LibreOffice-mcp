@@ -1,8 +1,9 @@
 # lo-mcp
 
-A stdio MCP server for LibreOffice Writer. Minimal scope on purpose: create,
-edit, and export Writer documents. No Calc/Impress yet — add them later if
-Writer proves useful.
+A stdio MCP server for LibreOffice Writer: create, edit, format and export
+Writer documents using Writer's own features — character and paragraph
+formatting, real lists, styles — through the UNO API (never by editing ODF
+XML). No Calc/Impress yet — add them later if Writer proves useful.
 
 ## Why this shape
 
@@ -25,11 +26,13 @@ connecting to the AICopilot addon running inside FreeCAD.
 
 ## Setup
 
-1. Build and install the extension:
+1. Quit LibreOffice completely (⌘Q), then build and install the extension:
    ```bash
    extension/build.sh
    /Applications/LibreOffice.app/Contents/MacOS/unopkg add --force dist/lo-mcp.oxt
    ```
+   (or Tools › Extension Manager › Add… and pick `dist/lo-mcp.oxt`).
+   Upgrading works the same way; `unopkg list` shows the installed version.
 2. Launch (or restart) LibreOffice.
 3. In LibreOffice: **lo-mcp menu > Start Server**. This opens
    `127.0.0.1:8794` — local-only, only listens while you've started it.
@@ -48,9 +51,137 @@ or the server wasn't started, it says so.
 
 ## Tools
 
-`check_connection`, `create_document`, `open_document`, `list_documents`,
-`get_text`, `insert_text`, `find_and_replace`, `save_document`,
-`export_document` (pdf/docx/odt/doc/rtf/txt/html), `close_document`.
+| Area | Tools |
+|---|---|
+| Connection & documents | `check_connection`, `list_documents`, `create_document`, `open_document`, `save_document`, `export_document` (pdf/docx/odt/doc/rtf/txt/html), `close_document` |
+| Reading | `get_text`, `find_text`, `get_text_format`, `get_paragraph_format`, `get_paragraph_style`, `get_table_cell`, `get_styles`, `list_styles` |
+| Characters | `format_text` |
+| Paragraphs | `format_paragraph`, `set_paragraph_style` |
+| Lists | `set_list`, `modify_list`, `remove_list` |
+| Inserting | `insert_content`, `insert_markdown`, `insert_text`, `insert_table`, `find_and_replace` |
+| Other | `select_text`, `undo`, `redo` |
+
+Every document tool takes a `doc_id` from `list_documents` /
+`create_document` / `open_document`, or `"active"` for the document
+focused in LibreOffice. The MCP tool descriptions document each parameter
+in detail; this section is the overview.
+
+### Targeting existing text
+
+`format_text`, `get_text_format`, `format_paragraph`,
+`get_paragraph_format`, `set_list`, `modify_list`, `remove_list` and
+`select_text` all take **one** of:
+
+- `search` — literal text (or `regex=true`), case-sensitive unless
+  `match_case=false`, optionally `whole_words=true`, plus `occurrence`:
+  a 1-based number, a negative number counting from the end, or `"all"`;
+- `selection=true` — whatever the user has selected in the Writer window
+  (for paragraph tools, a bare caret means "the paragraph it's in");
+- `paragraph_index` (+ `paragraph_end`) — 0-based body paragraphs, tables
+  excluded, as reported by `get_paragraph_format` and `find_text`.
+
+**Ambiguity is never resolved by guessing.** If a search matches several
+places and no `occurrence` is given, editing tools change nothing and
+return `applied: false, ambiguous: true` with every match numbered, its
+context (`…before [[match]] after…`), `paragraph_index`, or table/cell.
+The agent then calls again with the right `occurrence`. Read-only tools
+simply return all matches. `find_text` lists matches without changing
+anything.
+
+### Character formatting — `format_text` / `get_text_format`
+
+Bold, italic, underline (styles: single, double, dotted, dash, wave, bold),
+strikethrough, text colour, highlight, font family and size, superscript /
+subscript, hyperlinks, character styles, and `clear_direct_formatting`
+(like Format › Clear Direct Formatting: removes manual character
+attributes, keeps links and character styles). Only the attributes passed
+change; `false` explicitly turns one off; `"auto"` / `"none"` / `""`
+remove a colour, highlight, link or character style. Text is never
+retyped: properties are set on the existing range, so formatting outside
+it — and inside it, for attributes not mentioned — is preserved.
+`get_text_format` returns the range as runs of identically formatted text.
+
+### Paragraph formatting — `format_paragraph` / `get_paragraph_format`
+
+Alignment, left/right/first-line indents, space before/after, line
+spacing (`1.15`, `"double"`, `"150%"`, `"exact 14pt"`, `"at_least 12pt"`),
+paragraph style, page breaks before/after (optionally with a page style),
+and `clear_direct_formatting`. Lengths are numbers in cm or strings with
+a unit (`"12pt"`, `"1.5cm"`, `"10mm"`, `"0.5in"`). Without a target,
+`get_paragraph_format` describes every paragraph — style, outline level,
+list membership and label — which is the quickest map of a document.
+
+### Lists — `set_list` / `modify_list` / `remove_list`
+
+Lists are always native Writer lists, set through the paragraphs'
+`NumberingRules`, `NumberingStyleName` and `NumberingLevel`. No "-",
+"1." or "•" is ever written into the text.
+
+- `set_list` turns paragraphs into a list: `kind` (`bullet` / `number`
+  with `number_format` 1, a, A, i, I) creates direct list formatting like
+  Writer's toolbar buttons; `list_style` applies a list style already in
+  the document; `continue_previous` joins the nearest earlier list so its
+  numbering continues. A new list is independent of other lists, even
+  ones that use the same list style. `start_value` sets the first number.
+- `modify_list` changes `level` / `level_delta` (Tab / Shift+Tab),
+  restarts (`restart`, `start_value`) or continues numbering, and changes
+  one level's numbering format, bullet, `indent` and `hanging`. For a list
+  that uses a *list style* that last group would change the style for the
+  whole document, so it's refused unless `modify_style=true`.
+- `remove_list` turns items back into normal paragraphs, keeping their
+  text and paragraph style.
+
+### Styles — `get_styles`
+
+Paragraph, character, page and list styles, each with `name` (LibreOffice's
+internal name, the same in every UI language), `display_name` (what the
+user sees, e.g. "Titolo 1" in an Italian UI), `in_use`, `user_defined`,
+`parent`, and for paragraph styles `category` / `outline_level`. **Every
+tool accepts either name, case-insensitively**, so nothing assumes an
+English UI. Unknown names fail with suggestions. Tools only change which
+style text uses; styles themselves are modified only by
+`modify_list(..., modify_style=true)`.
+
+### Structured content — `insert_content` / `insert_markdown`
+
+`insert_content` inserts blocks — paragraphs (with runs of mixed
+formatting), headings 1–10, quotes, code blocks, nested lists (bullet,
+numbered, or a list style; per-item levels and kinds), horizontal rules
+and page breaks — at the end or `after_paragraph` / `before_paragraph`.
+New paragraphs don't inherit the neighbouring paragraph's style, list or
+bold text. Everything is validated before anything is written.
+
+`insert_markdown` converts a Markdown subset into the same blocks in the
+MCP server (`src/lo_mcp/markdown.py`): headings, paragraphs, hard line
+breaks, `**bold**`, `*italic*`, `~~strike~~`, `<u>underline</u>`,
+`` `code` `` (Source Text style), `[links](url)`, `^sup^`, `~sub~`,
+nested `-`/`1.` lists, `>` quotes, fenced code, `---` rules, and
+`\pagebreak`. No Markdown markers end up in the document. Tables and
+images are not converted.
+
+### Undo
+
+Each editing tool call is exactly one entry in Writer's Edit › Undo list
+(named "lo-mcp: …"), however many UNO calls it took. `undo` / `redo` use
+that same stack.
+
+### Documents opened in the LibreOffice GUI
+
+`list_documents` reflects every Writer document open in the running
+LibreOffice instance (via `desktop.getComponents()`), not just the ones
+lo-mcp opened or created:
+
+- documents the user opened by hand — including never-saved "Untitled N"
+  ones — get a `doc_id` the first time they're listed, and keep it for as
+  long as they stay open;
+- documents closed in the GUI disappear from the list and their `doc_id`
+  stops working (with a clear "has been closed" error);
+- each entry carries `doc_id`, `title`, `url`, `path` (`null` if unsaved),
+  `modified` and `active` (the document focused in the UI).
+
+`open_document` on a file that's already open reuses that document (same
+`doc_id`, `"reused": true`, window brought to front) instead of loading a
+second copy.
 
 ## Testing
 
@@ -58,11 +189,22 @@ or the server wasn't started, it says so.
 uv run pytest
 ```
 
-Requires LibreOffice running with the server started; skips otherwise.
+- `tests/test_document_registry.py`, `tests/test_format_helpers.py`,
+  `tests/test_markdown.py` run anywhere: they exercise the document
+  registry, value parsers, the block planner and the Markdown converter
+  against stand-ins for the UNO modules (`tests/conftest.py`).
+- `tests/test_writer_roundtrip.py` and `tests/test_formatting_integration.py`
+  need LibreOffice running with the server started and skip otherwise.
+  The formatting suite works on copies of `tests/fixtures/sample.odt`
+  (regenerate with `uv run python tests/fixtures/make_sample_odt.py`) and
+  looks localized style names up via `get_styles`, so it passes whatever
+  the UI language.
 
 ## Extending to Calc/Impress
 
 Add operations to `extension/pythonpath/lo_mcp_extension.py` (new `*Ops`
 class or methods, registered in `_OPS`) and matching thin `@mcp.tool()`
-wrappers in `src/lo_mcp/server.py`. The HTTP/extension plumbing doesn't
-change.
+wrappers in `src/lo_mcp/server.py`. UNO property helpers (formatting plans,
+list rules, style name resolution) live in
+`extension/pythonpath/lo_mcp_format.py`. The HTTP/extension plumbing
+doesn't change.
