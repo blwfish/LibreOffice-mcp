@@ -1,7 +1,7 @@
 """End-to-end test against the real lo-mcp LibreOffice extension.
 
 Requires LibreOffice to be running with the lo-mcp extension installed and
-its server started (lo-mcp menu > Start Server). Skipped automatically if
+its server started (AI Assistant menu > Connect the AI Assistant). Skipped automatically if
 the extension isn't reachable.
 """
 

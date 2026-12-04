@@ -14,10 +14,17 @@ Workflow: list_documents (or doc_id="active" for the document the user is lookin
 -> inspect with get_text / get_paragraph_format / find_text / get_text_format
 -> change with format_text, format_paragraph, set_list / modify_list / remove_list,
 insert_content / insert_markdown. Every change is one undoable step in Writer.
+Structure: remove_breaks (join paragraphs / drop line breaks), delete_paragraphs,
+footnotes/endnotes (list_notes, insert_note, edit_note, delete_notes), indexes
+(list_indexes, insert_index, modify_index, update_indexes, delete_index,
+insert_index_mark / list_index_marks / delete_index_marks).
 
 Rules of thumb:
 - Never type list markers ("- ", "1. ", "•") into the text: use set_list or list blocks.
 - Never retype a paragraph to change its formatting: target the existing text.
+- Never retype text to join paragraphs or drop empty ones: use remove_breaks / delete_paragraphs.
+- Never type note numbers or a table of contents by hand: use insert_note / insert_index.
+  Index paragraphs are generated: change them with modify_index, not as text.
 - If a search is ambiguous, nothing is changed and the matches come back numbered;
   call again with occurrence=<n> (or "all").
 - Style names may be given as shown in the user's UI language or as LibreOffice's
@@ -91,13 +98,13 @@ def check_connection() -> dict:
     """Check whether the lo-mcp LibreOffice extension is reachable.
 
     Call this first. If not connected, LibreOffice needs to be running with
-    the lo-mcp extension's server started (lo-mcp menu > Start Server).
+    the lo-mcp extension's server started (AI Assistant menu > Connect the AI Assistant).
     """
     if lo.ping():
         return {"connected": True}
     return {
         "connected": False,
-        "hint": "Launch LibreOffice, then use the lo-mcp menu > Start Server.",
+        "hint": "Launch LibreOffice, then use the AI Assistant menu > Connect the AI Assistant (Italian UI: Assistente AI > Attiva il collegamento con l'assistente).",
     }
 
 
@@ -586,6 +593,352 @@ def remove_list(
         "doc_id": doc_id,
         **_target(search, occurrence, regex, match_case, whole_words, selection, paragraph_index, paragraph_end),
     })
+
+
+# --------------------------------------------------------------------------
+# paragraph and line breaks
+# --------------------------------------------------------------------------
+
+
+@mcp.tool()
+def remove_breaks(
+    doc_id: DocId,
+    search: Search = None,
+    occurrence: Occurrence = None,
+    regex: Regex = False,
+    match_case: MatchCase = True,
+    whole_words: WholeWords = False,
+    selection: Selection = False,
+    paragraph_index: ParagraphIndex = None,
+    paragraph_end: ParagraphEnd = None,
+    breaks: Annotated[Literal["paragraph", "line", "all"], Field(
+        description="'paragraph': join paragraphs (remove Enter breaks); 'line': remove manual line breaks "
+                    "(Shift+Enter) inside the paragraphs, keeping them separate; 'all': both.")] = "paragraph",
+    separator: Annotated[str | None, Field(
+        description="What replaces each removed break: 'space' (default; never doubles an existing space), "
+                    "'none', 'line_break' (paragraphs become lines of one paragraph; breaks='paragraph' only), "
+                    "or any literal text such as ' / '.")] = None,
+) -> dict:
+    """Remove paragraph breaks ("a capo") by joining paragraphs, and/or manual line breaks.
+
+    The target's paragraphs are joined into one, like pressing Delete at
+    the end of each: the first paragraph keeps its style, list and
+    formatting, the text of the others keeps its character formatting.
+    A target of a single paragraph joins it with the NEXT one. Typical use:
+    text pasted from a PDF with a break at the end of every line ->
+    paragraph_index=first, paragraph_end=last.
+
+    Refused (nothing changed) when a table lies between the paragraphs,
+    when they are in different sections, or when they belong to an index
+    (tables of contents are regenerated: use modify_index). To delete
+    whole paragraphs, e.g. empty ones, use delete_paragraphs.
+    """
+    return lo.call("remove_breaks", {
+        "doc_id": doc_id,
+        **_target(search, occurrence, regex, match_case, whole_words, selection, paragraph_index, paragraph_end),
+        **_args(breaks=breaks, separator=separator),
+    })
+
+
+@mcp.tool()
+def delete_paragraphs(
+    doc_id: DocId,
+    search: Search = None,
+    occurrence: Occurrence = None,
+    regex: Regex = False,
+    match_case: MatchCase = True,
+    whole_words: WholeWords = False,
+    selection: Selection = False,
+    paragraph_index: ParagraphIndex = None,
+    paragraph_end: ParagraphEnd = None,
+    empty_only: Annotated[bool, Field(
+        description="Only delete the empty (or whitespace-only) paragraphs of the target. With no target: "
+                    "every empty paragraph in the document.")] = False,
+) -> dict:
+    """Delete whole paragraphs - text and paragraph break - e.g. the empty lines of a document.
+
+    The paragraph after the deleted ones keeps its own style and
+    formatting. Everything in a deleted paragraph goes with it (notes,
+    images anchored to it, index marks). With empty_only=true, empty
+    paragraphs that hold an image, field, note or page break are skipped
+    and reported in `skipped`. A document or table cell always keeps at
+    least one paragraph; paragraphs inside an index are never deleted (use
+    delete_index). One undo step.
+    """
+    return lo.call("delete_paragraphs", {
+        "doc_id": doc_id,
+        **_target(search, occurrence, regex, match_case, whole_words, selection, paragraph_index, paragraph_end),
+        **_args(empty_only=empty_only or None),
+    })
+
+
+# --------------------------------------------------------------------------
+# footnotes and endnotes
+# --------------------------------------------------------------------------
+
+NoteKind = Annotated[Literal["footnote", "endnote"], Field(description="Footnote (bottom of the page) or endnote (end of the document).")]
+
+
+@mcp.tool()
+def list_notes(
+    doc_id: DocId,
+    kind: Annotated[Literal["footnote", "endnote", "all"], Field(description="Which notes to list.")] = "all",
+) -> dict:
+    """List footnotes and endnotes in document order.
+
+    Each note has `number` (1-based position among notes of its kind - what
+    edit_note / delete_notes take), `label` (the mark shown in the text:
+    "1", "i", or a custom one like "*"), `custom_label`, `text`, `context`
+    (the text around its anchor, mark in [[...]]) and paragraph_index (or
+    table/cell). The notes' text is also searchable with find_text and
+    can be formatted with format_text.
+    """
+    return lo.call("list_notes", {"doc_id": doc_id, "kind": kind})
+
+
+@mcp.tool()
+def insert_note(
+    doc_id: DocId,
+    text: Annotated[str, Field(description='The note\'s text; "\\n" starts a new paragraph inside the note.')],
+    search: Search = None,
+    occurrence: Occurrence = None,
+    regex: Regex = False,
+    match_case: MatchCase = True,
+    whole_words: WholeWords = False,
+    selection: Selection = False,
+    paragraph_index: ParagraphIndex = None,
+    kind: NoteKind = "footnote",
+    position: Annotated[Literal["after", "before"], Field(description="Put the note mark after (default) or before the target text.")] = "after",
+    label: Annotated[str | None, Field(description="Custom mark instead of automatic numbering, e.g. '*'.")] = None,
+) -> dict:
+    """Insert a native Writer footnote or endnote anchored at the target text.
+
+    The mark goes right after the matched text (or at the end of the
+    paragraph for paragraph_index, or at the caret for selection=true) and
+    is numbered automatically. Never type note numbers or "[1]" into the
+    text yourself. Returns the new note(s) as list_notes describes them.
+    """
+    return lo.call("insert_note", {
+        "doc_id": doc_id,
+        **_target(search, occurrence, regex, match_case, whole_words, selection, paragraph_index, None),
+        **_args(text=text, kind=kind, position=position, label=label),
+    })
+
+
+@mcp.tool()
+def edit_note(
+    doc_id: DocId,
+    number: Annotated[int, Field(description="1-based note number from list_notes (negative counts from the end).")],
+    kind: NoteKind = "footnote",
+    text: Annotated[str | None, Field(description='New text of the note (replaces it all; "\\n" = new paragraph).')] = None,
+    label: Annotated[str | None, Field(description="New custom mark; '' returns to automatic numbering.")] = None,
+) -> dict:
+    """Change the text and/or the mark of an existing footnote or endnote.
+
+    To change only part of a note's text or its formatting, use
+    find_and_replace / format_text instead: they reach note text too.
+    """
+    return lo.call("edit_note", _args(doc_id=doc_id, number=number, kind=kind, text=text, label=label))
+
+
+@mcp.tool()
+def delete_notes(
+    doc_id: DocId,
+    numbers: Annotated[list[int] | int | Literal["all"], Field(description="Note number(s) from list_notes, or 'all'.")],
+    kind: NoteKind = "footnote",
+) -> dict:
+    """Delete footnotes or endnotes (the mark in the text and the note itself). The others renumber."""
+    return lo.call("delete_notes", {"doc_id": doc_id, "numbers": numbers, "kind": kind})
+
+
+# --------------------------------------------------------------------------
+# indexes: tables of contents, alphabetical indexes, ...
+# --------------------------------------------------------------------------
+
+IndexRef = Annotated[
+    str | int | None,
+    Field(description="Which index: its name or title, or its 1-based number from list_indexes. "
+                      "May be omitted when the document has only one."),
+]
+IndexTitle = Annotated[str | None, Field(description="Heading shown above the index ('' for none).")]
+IndexLevels = Annotated[int | None, Field(description="toc/user: how many outline levels to include (1-10).")]
+FromOutline = Annotated[bool | None, Field(description="toc: build from the headings (outline). Default true for a new toc.")]
+FromMarks = Annotated[bool | None, Field(description="toc/user: include entries added with insert_index_mark.")]
+FromStyles = Annotated[
+    dict[str, list[str] | str] | None,
+    Field(description='toc/user: also include paragraphs with these styles, per level, e.g. {"1": ["Title"], "2": ["Subtitle"]}. '
+                      "Replaces the previous mapping; {} turns it off."),
+]
+Hyperlinks = Annotated[bool | None, Field(description="toc/user/illustrations/tables/objects: entries are clickable links to their target.")]
+ChapterOnly = Annotated[bool | None, Field(description="Only the chapter the index is in, instead of the whole document.")]
+Protected = Annotated[bool | None, Field(description="Protect the index against manual changes (Writer's default: true).")]
+CaptionCategory = Annotated[str | None, Field(description="illustrations/tables: caption category to collect, e.g. 'Figure', 'Illustration', 'Table'.")]
+UserIndexName = Annotated[str | None, Field(description="user: name of the user-defined index type.")]
+AlphaOption = Annotated[bool | None, Field(description="alphabetical index option.")]
+
+
+def _index_options(**kw: Any) -> dict:
+    return _args(**kw)
+
+
+@mcp.tool()
+def list_indexes(doc_id: DocId) -> dict:
+    """List the document's indexes: tables of contents, alphabetical, illustration, table, user indexes, bibliographies.
+
+    Each has number, name, kind, title, its settings (levels, from_outline,
+    from_marks, from_styles, hyperlinks, protected, ...), paragraph_range
+    (the body paragraphs it occupies - never edit those directly: Writer
+    regenerates them) and its current entries.
+    """
+    return lo.call("list_indexes", {"doc_id": doc_id})
+
+
+@mcp.tool()
+def insert_index(
+    doc_id: DocId,
+    kind: Annotated[Literal["toc", "alphabetical", "illustrations", "tables", "objects", "user", "bibliography"],
+                    Field(description="toc = table of contents (Indice generale); alphabetical = Indice analitico.")] = "toc",
+    title: IndexTitle = None,
+    after_paragraph: Annotated[int | None, Field(description="Insert after this paragraph (0-based).")] = None,
+    before_paragraph: Annotated[int | None, Field(description="Insert before this paragraph (0-based); 0 = top of the document.")] = None,
+    levels: IndexLevels = None,
+    from_outline: FromOutline = None,
+    from_marks: FromMarks = None,
+    from_styles: FromStyles = None,
+    hyperlinks: Hyperlinks = None,
+    chapter_only: ChapterOnly = None,
+    protected: Protected = None,
+    caption_category: CaptionCategory = None,
+    user_index_name: UserIndexName = None,
+    combine_entries: AlphaOption = None,
+    case_sensitive: AlphaOption = None,
+    alphabetical_separators: AlphaOption = None,
+    keys_as_entries: AlphaOption = None,
+    capitalize: AlphaOption = None,
+) -> dict:
+    """Insert a native Writer index (Insert > Table of Contents and Index) and fill it.
+
+    Inserted at the end of the document unless after_paragraph /
+    before_paragraph is given (a table of contents usually goes at
+    before_paragraph=0 or after the title). A toc is built from the
+    headings like Writer's own; alphabetical/user indexes collect entries
+    added with insert_index_mark. Settings that don't apply to the kind
+    are refused. Returns the index as list_indexes describes it.
+    """
+    return lo.call("insert_index", {"doc_id": doc_id, "kind": kind, **_index_options(
+        title=title, after_paragraph=after_paragraph, before_paragraph=before_paragraph, levels=levels,
+        from_outline=from_outline, from_marks=from_marks, from_styles=from_styles, hyperlinks=hyperlinks,
+        chapter_only=chapter_only, protected=protected, caption_category=caption_category,
+        user_index_name=user_index_name, combine_entries=combine_entries, case_sensitive=case_sensitive,
+        alphabetical_separators=alphabetical_separators, keys_as_entries=keys_as_entries, capitalize=capitalize)})
+
+
+@mcp.tool()
+def modify_index(
+    doc_id: DocId,
+    index: IndexRef = None,
+    title: IndexTitle = None,
+    levels: IndexLevels = None,
+    from_outline: FromOutline = None,
+    from_marks: FromMarks = None,
+    from_styles: FromStyles = None,
+    hyperlinks: Hyperlinks = None,
+    chapter_only: ChapterOnly = None,
+    protected: Protected = None,
+    caption_category: CaptionCategory = None,
+    user_index_name: UserIndexName = None,
+    combine_entries: AlphaOption = None,
+    case_sensitive: AlphaOption = None,
+    alphabetical_separators: AlphaOption = None,
+    keys_as_entries: AlphaOption = None,
+    capitalize: AlphaOption = None,
+) -> dict:
+    """Change an existing index's settings (title, levels, sources, links, ...) and regenerate it.
+
+    Only the settings passed change. This is the way to edit a table of
+    contents: its paragraphs are generated, so never edit them as text.
+    """
+    return lo.call("modify_index", {"doc_id": doc_id, **_index_options(
+        index=index, title=title, levels=levels, from_outline=from_outline, from_marks=from_marks,
+        from_styles=from_styles, hyperlinks=hyperlinks, chapter_only=chapter_only, protected=protected,
+        caption_category=caption_category, user_index_name=user_index_name, combine_entries=combine_entries,
+        case_sensitive=case_sensitive, alphabetical_separators=alphabetical_separators,
+        keys_as_entries=keys_as_entries, capitalize=capitalize)})
+
+
+@mcp.tool()
+def update_indexes(doc_id: DocId, index: IndexRef = None) -> dict:
+    """Regenerate one index or (default) all of them, like Tools > Update > Update All.
+
+    Run it after changing headings, adding/removing index marks, or any
+    edit that moves page numbers.
+    """
+    return lo.call("update_indexes", _args(doc_id=doc_id, index=index))
+
+
+@mcp.tool()
+def delete_index(doc_id: DocId, index: IndexRef = None) -> dict:
+    """Delete an index (the whole table of contents / index section). Index marks in the text are kept."""
+    return lo.call("delete_index", _args(doc_id=doc_id, index=index))
+
+
+MarkKind = Annotated[Literal["alphabetical", "toc", "user"], Field(description="Which kind of index the entry feeds.")]
+
+
+@mcp.tool()
+def list_index_marks(
+    doc_id: DocId,
+    kind: Annotated[Literal["alphabetical", "toc", "user", "all"], Field(description="Which marks to list.")] = "all",
+) -> dict:
+    """List index entries marked in the text (Insert > Table of Contents and Index > Index Entry).
+
+    Each mark has number (for delete_index_marks), kind, entry (what the
+    index shows), text (the marked text, '' for a point mark with its own
+    entry), key1/key2, main_entry, level, paragraph_index and context.
+    """
+    return lo.call("list_index_marks", {"doc_id": doc_id, "kind": kind})
+
+
+@mcp.tool()
+def insert_index_mark(
+    doc_id: DocId,
+    search: Search = None,
+    occurrence: Occurrence = None,
+    regex: Regex = False,
+    match_case: MatchCase = True,
+    whole_words: WholeWords = False,
+    selection: Selection = False,
+    paragraph_index: ParagraphIndex = None,
+    kind: MarkKind = "alphabetical",
+    entry: Annotated[str | None, Field(description="Text shown in the index, if different from the target text.")] = None,
+    key1: Annotated[str | None, Field(description="alphabetical: first-level key; the entry is listed under it.")] = None,
+    key2: Annotated[str | None, Field(description="alphabetical: second-level key (needs key1).")] = None,
+    main_entry: Annotated[bool | None, Field(description="alphabetical: main entry (its page number is emphasized).")] = None,
+    level: Annotated[int | None, Field(description="toc/user: level of the entry (1-10).")] = None,
+    user_index_name: UserIndexName = None,
+) -> dict:
+    """Mark text as an index entry (for an alphabetical index, a user index, or an extra toc entry).
+
+    The target text is not changed. occurrence='all' marks every match
+    (e.g. every occurrence of a term). Run update_indexes afterwards so the
+    indexes show the new entries.
+    """
+    return lo.call("insert_index_mark", {
+        "doc_id": doc_id,
+        **_target(search, occurrence, regex, match_case, whole_words, selection, paragraph_index, None),
+        **_args(kind=kind, entry=entry, key1=key1, key2=key2, main_entry=main_entry, level=level,
+                user_index_name=user_index_name),
+    })
+
+
+@mcp.tool()
+def delete_index_marks(
+    doc_id: DocId,
+    numbers: Annotated[list[int] | int | Literal["all"], Field(description="Mark number(s) from list_index_marks (with the same kind), or 'all'.")],
+    kind: Annotated[Literal["alphabetical", "toc", "user", "all"], Field(description="Kind filter, as used with list_index_marks.")] = "all",
+) -> dict:
+    """Remove index entries from the text (the text itself stays). Run update_indexes afterwards."""
+    return lo.call("delete_index_marks", {"doc_id": doc_id, "numbers": numbers, "kind": kind})
 
 
 # --------------------------------------------------------------------------

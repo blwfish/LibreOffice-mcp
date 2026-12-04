@@ -254,3 +254,84 @@ def test_plan_blocks_code_run_uses_source_text_style(lof, styles):
 def test_plan_blocks_rejects(lof, styles, blocks, msg):
     with pytest.raises(ValueError, match=msg):
         lof.plan_blocks(blocks, styles)
+
+
+# ---- indexes ---------------------------------------------------------------
+
+def test_index_plan_toc(lof, styles):
+    plan, level_styles, links = lof.index_plan(
+        "toc", {"title": "Indice", "levels": 3, "from_outline": True, "hyperlinks": True}, styles)
+    assert _ops(plan) == {"Title": ("set", "Indice"), "Level": ("set", 3), "CreateFromOutline": ("set", True)}
+    assert level_styles is None and links is True
+
+
+def test_index_plan_from_styles_resolves_display_names(lof, styles):
+    plan, level_styles, _ = lof.index_plan("toc", {"from_styles": {"1": "Titolo 1", 2: ["Heading 2", "Citazioni"]}}, styles)
+    assert level_styles == {1: ["Heading 1"], 2: ["Heading 2", "Quotations"]}
+    assert _ops(plan)["CreateFromLevelParagraphStyles"] == ("set", True)
+    plan, level_styles, _ = lof.index_plan("toc", {"from_styles": {}}, styles)
+    assert level_styles == {} and _ops(plan)["CreateFromLevelParagraphStyles"] == ("set", False)
+
+
+def test_index_plan_caption_category_switches_labels_on(lof, styles):
+    plan, _, _ = lof.index_plan("illustrations", {"caption_category": "Figure"}, styles)
+    assert _ops(plan) == {"LabelCategory": ("set", "Figure"), "CreateFromLabels": ("set", True)}
+
+
+@pytest.mark.parametrize("kind,opts,msg", [
+    ("index", {}, "kind must be"),
+    ("alphabetical", {"levels": 2}, "does not apply"),
+    ("toc", {"combine_entries": True}, "does not apply"),
+    ("bibliography", {"hyperlinks": True}, "does not apply"),
+    ("toc", {"levels": 11}, "1-10"),
+    ("toc", {"levels": True}, "1-10"),
+    ("toc", {"from_outline": "yes"}, "true or false"),
+    ("toc", {"from_styles": {"0": ["Heading 1"]}}, "1-10"),
+    ("toc", {"from_styles": {"x": ["Heading 1"]}}, "not a number"),
+    ("toc", {"from_styles": {"1": ["Nope"]}}, "no style"),
+    ("toc", {"from_styles": ["Heading 1"]}, "map a level"),
+    ("user", {"user_index_name": " "}, "empty"),
+    ("toc", {"colour": "red"}, "unknown index option"),
+])
+def test_index_plan_rejects(lof, styles, kind, opts, msg):
+    with pytest.raises(ValueError, match=msg):
+        lof.index_plan(kind, opts, styles)
+
+
+def _types(tokens):
+    return [t["TokenType"] for t in tokens]
+
+
+def test_with_hyperlink_tokens_adds_and_removes(lof):
+    plain = [{"TokenType": "TokenEntryNumber"}, {"TokenType": "TokenEntryText"},
+             {"TokenType": "TokenTabStop", "TabStopRightAligned": True}, {"TokenType": "TokenPageNumber"}]
+    linked = lof.with_hyperlink_tokens(plain, True)
+    assert _types(linked) == ["TokenHyperlinkStart", "TokenEntryNumber", "TokenEntryText", "TokenHyperlinkEnd",
+                              "TokenTabStop", "TokenPageNumber"]
+    assert linked[4]["TabStopRightAligned"] is True  # other token settings survive
+    assert lof.with_hyperlink_tokens(linked, True) == linked  # idempotent
+    assert lof.with_hyperlink_tokens(linked, False) == plain
+    assert lof.with_hyperlink_tokens([{"TokenType": "TokenPageNumber"}], True) == [{"TokenType": "TokenPageNumber"}]
+
+
+# ---- joining paragraphs --------------------------------------------------------
+
+@pytest.mark.parametrize("value,expected", [
+    (None, " "), ("space", " "), ("none", ""), ("line_break", "\n"), (" / ", " / "),
+])
+def test_parse_separator(lof, value, expected):
+    assert lof.parse_separator(value) == expected
+
+
+@pytest.mark.parametrize("before,after,sep,gap", [
+    ("che", "continua", " ", " "),
+    ("che ", "continua", " ", ""),      # never doubles a space
+    ("che", " continua", " ", ""),
+    ("", "continua", " ", ""),          # joining an empty paragraph adds nothing
+    ("che", "", "\n", ""),
+    ("uno", "due", "\n", "\n"),
+    ("uno", "due", " / ", " / "),
+    ("uno", "due", "", ""),
+])
+def test_join_gap(lof, before, after, sep, gap):
+    assert lof.join_gap(before, after, sep) == gap
