@@ -1,4 +1,7 @@
 <?xml version='1.0' encoding='UTF-8'?>
+<!-- Top-level "AI Assistant" menu: turns the local MCP bridge (127.0.0.1:8794)
+     on and off, and shows its status. Items dispatch to trigger() in
+     pythonpath/lo_mcp_extension.py. -->
 <oor:component-data xmlns:oor="http://openoffice.org/2001/registry"
                      xmlns:xs="http://www.w3.org/2001/XMLSchema"
                      oor:name="Addons"
@@ -7,13 +10,14 @@
         <node oor:name="OfficeMenuBar">
             <node oor:name="net.blw.lomcp.menu" oor:op="replace">
                 <prop oor:name="Title" oor:type="xs:string">
-                    <value xml:lang="en-US">lo-mcp</value>
+                    <value xml:lang="en-US">AI Assistant</value>
+                    <value xml:lang="it">Assistente AI</value>
                 </prop>
                 <prop oor:name="Target" oor:type="xs:string">
                     <value>_self</value>
                 </prop>
                 <prop oor:name="URL" oor:type="xs:string">
-                    <value>service:net.blw.lomcp.Extension?start</value>
+                    <value/>
                 </prop>
                 <prop oor:name="ImageIdentifier" oor:type="xs:string">
                     <value/>
@@ -21,7 +25,8 @@
                 <node oor:name="Submenu">
                     <node oor:name="m1" oor:op="replace">
                         <prop oor:name="Title" oor:type="xs:string">
-                            <value xml:lang="en-US">Start Server</value>
+                            <value xml:lang="en-US">Connect the AI Assistant</value>
+                            <value xml:lang="it">Attiva il collegamento con l&apos;assistente</value>
                         </prop>
                         <prop oor:name="URL" oor:type="xs:string">
                             <value>service:net.blw.lomcp.Extension?start</value>
@@ -32,10 +37,28 @@
                     </node>
                     <node oor:name="m2" oor:op="replace">
                         <prop oor:name="Title" oor:type="xs:string">
-                            <value xml:lang="en-US">Stop Server</value>
+                            <value xml:lang="en-US">Disconnect the AI Assistant</value>
+                            <value xml:lang="it">Disattiva il collegamento</value>
                         </prop>
                         <prop oor:name="URL" oor:type="xs:string">
                             <value>service:net.blw.lomcp.Extension?stop</value>
+                        </prop>
+                        <prop oor:name="Target" oor:type="xs:string">
+                            <value>_self</value>
+                        </prop>
+                    </node>
+                    <node oor:name="m3" oor:op="replace">
+                        <prop oor:name="URL" oor:type="xs:string">
+                            <value>private:separator</value>
+                        </prop>
+                    </node>
+                    <node oor:name="m4" oor:op="replace">
+                        <prop oor:name="Title" oor:type="xs:string">
+                            <value xml:lang="en-US">Connection Status…</value>
+                            <value xml:lang="it">Stato del collegamento…</value>
+                        </prop>
+                        <prop oor:name="URL" oor:type="xs:string">
+                            <value>service:net.blw.lomcp.Extension?status</value>
                         </prop>
                         <prop oor:name="Target" oor:type="xs:string">
                             <value>_self</value>

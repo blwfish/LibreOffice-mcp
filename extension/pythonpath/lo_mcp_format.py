@@ -912,3 +912,188 @@ def _plan_list(block, styles, where, g, lists, para):
         "continue_previous": cont,
         "level_kinds": level_kinds or None,
     })
+
+
+# ---- indexes (tables of contents, alphabetical indexes, ...) -------------
+
+# kind -> UNO service of the index. "toc" is Writer's Table of Contents
+# (Insert > Table of Contents and Index), "alphabetical" its Alphabetical Index.
+INDEX_KINDS = {
+    "toc": "com.sun.star.text.ContentIndex",
+    "alphabetical": "com.sun.star.text.DocumentIndex",
+    "user": "com.sun.star.text.UserIndex",
+    "illustrations": "com.sun.star.text.IllustrationsIndex",
+    "tables": "com.sun.star.text.TableIndex",
+    "objects": "com.sun.star.text.ObjectIndex",
+    "bibliography": "com.sun.star.text.Bibliography",
+}
+# Index marks: the entries that feed toc / alphabetical / user indexes.
+MARK_KINDS = {
+    "toc": "com.sun.star.text.ContentIndexMark",
+    "alphabetical": "com.sun.star.text.DocumentIndexMark",
+    "user": "com.sun.star.text.UserIndexMark",
+}
+MAX_INDEX_LEVEL = 10
+_ALL_INDEXES = tuple(INDEX_KINDS)
+_LINKABLE = ("toc", "user", "illustrations", "tables", "objects")
+_CAPTIONED = ("illustrations", "tables")
+
+# option -> (UNO property, value kind, index kinds it applies to)
+INDEX_OPTIONS = {
+    "title": ("Title", "str", _ALL_INDEXES),
+    "protected": ("IsProtected", "bool", _ALL_INDEXES),
+    "levels": ("Level", "level", ("toc", "user")),
+    "from_outline": ("CreateFromOutline", "bool", ("toc",)),
+    "from_marks": ("CreateFromMarks", "bool", ("toc", "user")),
+    "chapter_only": ("CreateFromChapter", "bool", tuple(k for k in INDEX_KINDS if k != "bibliography")),
+    "user_index_name": ("UserIndexName", "str", ("user",)),
+    "caption_category": ("LabelCategory", "str", _CAPTIONED),
+    "combine_entries": ("UseCombinedEntries", "bool", ("alphabetical",)),
+    "case_sensitive": ("IsCaseSensitive", "bool", ("alphabetical",)),
+    "alphabetical_separators": ("UseAlphabeticalSeparators", "bool", ("alphabetical",)),
+    "keys_as_entries": ("UseKeyAsEntry", "bool", ("alphabetical",)),
+    "capitalize": ("UseUpperCase", "bool", ("alphabetical",)),
+}
+# Options handled by dedicated code rather than a single property.
+INDEX_SPECIAL_OPTIONS = {
+    "from_styles": ("toc", "user"),
+    "hyperlinks": _LINKABLE,
+}
+INDEX_OPTION_KEYS = tuple(INDEX_OPTIONS) + tuple(INDEX_SPECIAL_OPTIONS)
+
+
+def check_index_kind(kind):
+    if kind not in INDEX_KINDS:
+        raise ValueError(f"kind must be one of {list(INDEX_KINDS)}, got {kind!r}")
+    return kind
+
+
+def index_kind_of(index):
+    for kind, service in INDEX_KINDS.items():
+        try:
+            if index.supportsService(service):
+                return kind
+        except Exception:
+            pass
+    return "unknown"
+
+
+def mark_kind_of(mark):
+    for kind, service in MARK_KINDS.items():
+        try:
+            if mark.supportsService(service):
+                return kind
+        except Exception:
+            pass
+    return "unknown"
+
+
+def _check_index_level(value, what):
+    if isinstance(value, bool) or not isinstance(value, int) or not 1 <= value <= MAX_INDEX_LEVEL:
+        raise ValueError(f"{what} must be an integer 1-{MAX_INDEX_LEVEL}, got {value!r}")
+    return value
+
+
+def index_plan(kind, opts, styles):
+    """Validate index options for an index of `kind`.
+
+    Returns (plan, level_styles, hyperlinks): `plan` is a list of property
+    operations for apply_plan; `level_styles` is None or {level 1-10: [style
+    programmatic names]} (also switching CreateFromLevelParagraphStyles on);
+    `hyperlinks` is None or a bool (entries become clickable links).
+    """
+    check_index_kind(kind)
+    plan = []
+    for key, value in opts.items():
+        if value is None:
+            continue
+        if key in INDEX_SPECIAL_OPTIONS:
+            kinds = INDEX_SPECIAL_OPTIONS[key]
+        elif key in INDEX_OPTIONS:
+            kinds = INDEX_OPTIONS[key][2]
+        else:
+            raise ValueError(f"unknown index option {key!r}; known: {sorted(INDEX_OPTION_KEYS)}")
+        if kind not in kinds:
+            raise ValueError(f"{key} does not apply to a {kind} index (only to: {', '.join(kinds)})")
+        if key in INDEX_SPECIAL_OPTIONS:
+            continue
+        prop, vkind, _ = INDEX_OPTIONS[key]
+        if vkind == "bool":
+            if not isinstance(value, bool):
+                raise ValueError(f"{key} must be true or false, got {value!r}")
+        elif vkind == "str":
+            if not isinstance(value, str):
+                raise ValueError(f"{key} must be a string, got {value!r}")
+            if key in ("user_index_name", "caption_category") and not value.strip():
+                raise ValueError(f"{key} must not be empty")
+        elif vkind == "level":
+            _check_index_level(value, key)
+        plan.append(_set(prop, value))
+        if key == "caption_category":
+            plan.append(_set("CreateFromLabels", True))
+
+    level_styles = None
+    fs = opts.get("from_styles")
+    if fs is not None:
+        if not isinstance(fs, dict):
+            raise ValueError('from_styles must map a level to style names, e.g. {"1": ["Title"], "2": ["Subtitle"]}')
+        level_styles = {}
+        for lvl, names in fs.items():
+            try:
+                lvl_i = int(lvl)
+            except (TypeError, ValueError):
+                raise ValueError(f"from_styles: level {lvl!r} is not a number") from None
+            _check_index_level(lvl_i, "from_styles level")
+            if isinstance(names, str):
+                names = [names]
+            if not isinstance(names, list) or not all(isinstance(n, str) and n for n in names):
+                raise ValueError(f"from_styles[{lvl!r}] must be a style name or a list of style names")
+            level_styles[lvl_i] = [styles.resolve("ParagraphStyles", n) for n in names]
+        plan.append(_set("CreateFromLevelParagraphStyles", bool(any(level_styles.values()))))
+
+    hyperlinks = opts.get("hyperlinks")
+    if hyperlinks is not None and not isinstance(hyperlinks, bool):
+        raise ValueError(f"hyperlinks must be true or false, got {hyperlinks!r}")
+    return plan, level_styles, hyperlinks
+
+
+def with_hyperlink_tokens(tokens, enable):
+    """One index level's format (a list of token dicts with 'TokenType')
+    with the entry turned into a hyperlink (or not): LS before the first
+    token, LE after the entry text/number - like Writer's own default."""
+    out = [t for t in tokens if t.get("TokenType") not in ("TokenHyperlinkStart", "TokenHyperlinkEnd")]
+    if not enable:
+        return out
+    end = None
+    for i, t in enumerate(out):
+        if t.get("TokenType") in ("TokenEntryText", "TokenEntryNumber", "TokenEntry", "TokenChapterInfo"):
+            end = i
+    if end is None:
+        return out  # nothing to link (e.g. a level with an empty format)
+    return [{"TokenType": "TokenHyperlinkStart"}] + out[:end + 1] + [{"TokenType": "TokenHyperlinkEnd"}] + out[end + 1:]
+
+
+# ---- joining paragraphs ----------------------------------------------------
+
+SEPARATORS = {"space": " ", "none": "", "line_break": "\n"}
+
+
+def parse_separator(value):
+    """'space' (default), 'none', 'line_break', or any literal string."""
+    if value is None:
+        return " "
+    if not isinstance(value, str):
+        raise ValueError(f"separator must be a string, got {value!r}")
+    return SEPARATORS.get(value, value)
+
+
+def join_gap(before, after, sep):
+    """What to put between the end of one paragraph's text and the start
+    of the next when joining them: `sep`, except that a space separator is
+    dropped when either side already has whitespace there (or is empty), so
+    joining never doubles spaces."""
+    if not before or not after:
+        return ""
+    if sep == " " and (before[-1].isspace() or after[0].isspace()):
+        return ""
+    return sep

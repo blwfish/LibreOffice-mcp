@@ -7,9 +7,9 @@ Exposes a small local HTTP server so an external, unconstrained MCP client
 process can drive Writer without ever spawning or dlopen-ing anything
 belonging to the signed LibreOffice app bundle.
 
-Started manually via Tools > lo-mcp > Start Server (see Addons.xcu) rather
-than auto-starting on launch, so the HTTP port is only open when you
-actually want it.
+Starts with LibreOffice (Jobs.xcu) and is turned on and off from the
+"AI Assistant" / "Assistente AI" menu (Addons.xcu), which also shows the
+connection status.
 """
 
 import http.server
@@ -64,8 +64,8 @@ if _here and _here not in sys.path:
 import lo_mcp_format as lof  # noqa: E402  (sibling module, see above)
 
 IMPLEMENTATION_NAME = "net.blw.lomcp.Extension"
-# JobExecutor: the Tools > lo-mcp menu (Addons.xcu) dispatches
-# service:net.blw.lomcp.Extension?start / ?stop to trigger().
+# JobExecutor: the "AI Assistant" menu (Addons.xcu) dispatches
+# service:net.blw.lomcp.Extension?start / ?stop / ?status to trigger().
 # Job: Jobs.xcu registers this same implementation to auto-run on the
 # OnStartApp / onFirstVisibleTask application events, via execute().
 SERVICE_NAMES = ("com.sun.star.task.JobExecutor", "com.sun.star.task.Job")
@@ -1246,6 +1246,760 @@ class WriterOps:
                 "paragraphs": self._list_summary(paras, styles)}
 
     # ------------------------------------------------------------------
+    # paragraph breaks: joining and deleting paragraphs
+    # ------------------------------------------------------------------
+
+    def _elements(self, text):
+        """Paragraphs and tables of a text, in order."""
+        return list(_iter_enum(text.createEnumeration()))
+
+    @staticmethod
+    def _position_in(text, elements, para):
+        for k, el in enumerate(elements):
+            if _supports(el, "com.sun.star.text.Paragraph"):
+                try:
+                    if text.compareRegionStarts(el.getStart(), para.getStart()) == 0:
+                        return k
+                except Exception:
+                    pass
+        raise ValueError("internal error: paragraph not found in its own text")
+
+    def _group_by_text(self, doc, targets):
+        """[(text, elements, sorted positions of the target paragraphs)],
+        one entry per text (the body, each table cell, ...)."""
+        body = doc.getText()
+        groups = []
+        body_targets = [i for _, i in targets if i is not None]
+        if body_targets:
+            elements = self._elements(body)
+            para_pos = [k for k, el in enumerate(elements) if _supports(el, "com.sun.star.text.Paragraph")]
+            groups.append((body, elements, sorted({para_pos[i] for i in body_targets})))
+        others = []
+        for p, i in targets:
+            if i is not None:
+                continue
+            text = p.getText()
+            for entry in others:
+                if entry[0] == text:
+                    entry[2].append(p)
+                    break
+            else:
+                others.append((text, None, [p]))
+        for text, _, ps in others:
+            elements = self._elements(text)
+            groups.append((text, elements, sorted({self._position_in(text, elements, p) for p in ps})))
+        return groups
+
+    @staticmethod
+    def _section_name(para):
+        try:
+            sec = para.TextSection
+            return sec.getName() if sec is not None else None
+        except Exception:
+            return None
+
+    @staticmethod
+    def _index_name(para):
+        """Name of the index (table of contents, ...) a paragraph belongs to, or None."""
+        try:
+            ix = para.DocumentIndex
+            return ix.getName() if ix is not None else None
+        except Exception:
+            return None
+
+    @staticmethod
+    def _runs(positions):
+        runs = []
+        for k in positions:
+            if runs and k == runs[-1][-1] + 1:
+                runs[-1].append(k)
+            else:
+                runs.append([k])
+        return runs
+
+    def remove_breaks(self, args):
+        doc = self._doc(args["doc_id"])
+        breaks = args.get("breaks") or "paragraph"
+        if breaks not in ("paragraph", "line", "all"):
+            raise ValueError(f"breaks must be 'paragraph', 'line' or 'all', got {breaks!r}")
+        sep = lof.parse_separator(args.get("separator"))
+        if breaks != "paragraph" and sep == "\n":
+            raise ValueError("separator='line_break' only makes sense with breaks='paragraph'")
+        targets = self._target_paragraphs(doc, args, "para")
+        if not targets:
+            raise ValueError("the target contains no paragraphs")
+        for p, i in targets:
+            name = self._index_name(p)
+            if name:
+                raise ValueError(
+                    f"paragraph {i} is part of the index {name!r}, which Writer regenerates; "
+                    "change the index with modify_index instead"
+                )
+        groups = self._group_by_text(doc, targets)
+        joins = []  # (text, paragraph whose break goes, next paragraph)
+        if breaks in ("paragraph", "all"):
+            for text, elements, positions in groups:
+                if len(positions) == 1:
+                    positions = positions + [positions[0] + 1]  # one paragraph: join it with the next one
+                for a, b in zip(positions, positions[1:]):
+                    if b != a + 1 or b >= len(elements) or not _supports(elements[b], "com.sun.star.text.Paragraph"):
+                        what = "a table" if b < len(elements) and b == a + 1 else "other content"
+                        if b >= len(elements):
+                            raise ValueError("the last paragraph (of the document, or of its table cell) has no following paragraph to join with")
+                        raise ValueError(
+                            f"the paragraphs to join are not consecutive ({what} lies between them); "
+                            "target a run of consecutive paragraphs"
+                        )
+                    pa, pb = elements[a], elements[b]
+                    if self._section_name(pa) != self._section_name(pb):
+                        raise ValueError(
+                            f"can't join across a section boundary ({self._section_name(pa)!r} / "
+                            f"{self._section_name(pb)!r})"
+                        )
+                    joins.append((text, pa, pb))
+
+        joined = line_breaks = 0
+        with _undo_group(doc, "lo-mcp: remove breaks"):
+            if breaks in ("line", "all"):
+                # First, while the paragraphs are still the targeted ones.
+                for p, _ in reversed(targets):
+                    line_breaks += self._remove_line_breaks(p, sep)
+            # Back to front, so the paragraphs still to be joined don't move.
+            # Only `pa` is used here: joining an *empty* paragraph with the
+            # next one makes Writer drop the empty one, so the `pb` of the
+            # previous pair may no longer exist (adjacency was checked above).
+            for text, pa, _ in reversed(joins):
+                c = text.createTextCursorByRange(pa.getEnd())
+                c.goRight(1, True)  # exactly the paragraph break
+                probe = text.createTextCursorByRange(c.getEnd())
+                probe.gotoEndOfParagraph(True)
+                gap = lof.join_gap(pa.getString(), probe.getString(), sep)
+                c.setString("")  # like the Delete key: the first paragraph's attributes stay
+                if gap == "\n":
+                    text.insertControlCharacter(c, LINE_BREAK, False)
+                elif gap:
+                    text.insertString(c, gap, False)
+                joined += 1
+
+        result = {"applied": True, "paragraph_breaks_removed": joined, "line_breaks_removed": line_breaks}
+        if joins and joins[0][0] == doc.getText():
+            paras = _paragraphs(doc)
+            first = _body_index(doc, paras, joins[0][1])
+            if first is not None:
+                result["paragraph_index"] = first
+                result["text"] = paras[first].getString()[:200]
+        return result
+
+    def _remove_line_breaks(self, para, sep):
+        """Replace the manual line breaks (Shift+Enter) in para; returns how many."""
+        text = para.getText()
+        found = []  # (portion start, offsets of "\n" in the portion)
+        for portion in _iter_enum(para.createEnumeration()):
+            try:
+                kind = portion.TextPortionType
+            except Exception:
+                continue
+            if kind not in ("Text", "ControlCharacter"):
+                continue
+            s = portion.getString()
+            offsets = [k for k, ch in enumerate(s) if ch in "\n "]
+            if offsets:
+                found.append((portion.getStart(), s, offsets))
+        count = 0
+        for start, s, offsets in reversed(found):
+            for off in reversed(offsets):
+                c = text.createTextCursorByRange(start)
+                c.goRight(off, False)
+                c.goRight(1, True)
+                c.setString(lof.join_gap(s[:off] or "x", s[off + 1:] or "x", sep))
+                count += 1
+        return count
+
+    def delete_paragraphs(self, args):
+        doc = self._doc(args["doc_id"])
+        empty_only = bool(args.get("empty_only"))
+        if self._target_modes(args):
+            targets = self._target_paragraphs(doc, args, "para")
+        elif empty_only:
+            targets = [(p, i) for i, p in enumerate(_paragraphs(doc))]
+        else:
+            raise ValueError(
+                "say which paragraphs to delete (search=, selection=true or paragraph_index=), "
+                "or pass empty_only=true alone to delete every empty paragraph in the document"
+            )
+        skipped = []
+        keep = []
+        for p, i in targets:
+            name = self._index_name(p)
+            if name:
+                skipped.append({"paragraph_index": i, "reason": f"part of the index {name!r} (use delete_index)"})
+                continue
+            if empty_only:
+                if p.getString().strip():
+                    continue
+                reason = self._keep_empty_reason(p)
+                if reason:
+                    skipped.append({"paragraph_index": i, "reason": reason})
+                    continue
+            keep.append((p, i))
+        if not keep:
+            return {"applied": False, "deleted": 0, "skipped": skipped,
+                    "message": "no paragraph to delete" + (" (none is empty)" if empty_only and not skipped else "")}
+
+        plan = []  # (text, range start, range end) to clear, in document order per text
+        for text, elements, positions in self._group_by_text(doc, keep):
+            for run in self._runs(positions):
+                first, last = elements[run[0]], elements[run[-1]]
+                nxt = elements[run[-1] + 1] if run[-1] + 1 < len(elements) else None
+                prv = elements[run[0] - 1] if run[0] > 0 else None
+                sec = self._section_name(first)
+                if nxt is not None and _supports(nxt, "com.sun.star.text.Paragraph") and self._section_name(nxt) == sec:
+                    # whole paragraphs up to the next one: Writer keeps the next paragraph's attributes
+                    plan.append((text, first.getStart(), nxt.getStart(), run))
+                elif prv is not None and _supports(prv, "com.sun.star.text.Paragraph") and self._section_name(prv) == sec:
+                    plan.append((text, prv.getEnd(), last.getEnd(), run))
+                else:
+                    skipped.append({
+                        "paragraph_index": None if text != doc.getText() else self._run_indexes(doc, run, elements),
+                        "reason": "a document, table cell or section always keeps at least one paragraph "
+                                  "(or the paragraph sits between two tables)",
+                    })
+        deleted = 0
+        with _undo_group(doc, "lo-mcp: delete paragraphs"):
+            for text, start, end, run in reversed(plan):
+                c = text.createTextCursorByRange(start)
+                c.gotoRange(end, True)
+                c.setString("")
+                deleted += len(run)
+        return {"applied": deleted > 0, "deleted": deleted, "skipped": skipped,
+                "paragraph_count": len(_paragraphs(doc))}
+
+    @staticmethod
+    def _run_indexes(doc, run, elements):
+        para_pos = [k for k, el in enumerate(elements) if _supports(el, "com.sun.star.text.Paragraph")]
+        return [para_pos.index(k) for k in run if k in para_pos]
+
+    @staticmethod
+    def _keep_empty_reason(para):
+        """Why an empty-looking paragraph should survive empty_only, or None."""
+        for portion in _iter_enum(para.createEnumeration()):
+            kind = getattr(portion, "TextPortionType", "Text")
+            if kind not in ("Text", "SoftPageBreak", "Bookmark"):
+                return f"contains a {kind} (image, field, note, ...)"
+        try:
+            if any(True for _ in _iter_enum(para.createContentEnumeration("com.sun.star.text.TextContent"))):
+                return "has an image or frame anchored to it"
+        except Exception:
+            pass
+        if _break_type_name(para.BreakType) != "none" or (getattr(para, "PageDescName", "") or ""):
+            return "carries a page break"
+        return None
+
+    # ------------------------------------------------------------------
+    # footnotes and endnotes
+    # ------------------------------------------------------------------
+
+    _NOTE_SERVICES = {"footnote": "com.sun.star.text.Footnote", "endnote": "com.sun.star.text.Endnote"}
+
+    @staticmethod
+    def _note_kind(kind, allow_all=False):
+        kind = kind or "footnote"
+        allowed = ("footnote", "endnote", "all") if allow_all else ("footnote", "endnote")
+        if kind not in allowed:
+            raise ValueError(f"kind must be one of {list(allowed)}, got {kind!r}")
+        return kind
+
+    @staticmethod
+    def _notes(doc, kind):
+        coll = doc.getFootnotes() if kind == "footnote" else doc.getEndnotes()
+        return [coll.getByIndex(i) for i in range(coll.getCount())]
+
+    def _describe_note(self, doc, paras, kind, number, note):
+        anchor = note.getAnchor()
+        d = {
+            "kind": kind,
+            "number": number,
+            "label": anchor.getString(),
+            "custom_label": bool(note.getLabel()),
+            "text": note.getString(),
+            "context": _context(anchor),
+        }
+        d["paragraph_index"] = _body_index(doc, paras, anchor)
+        if d["paragraph_index"] is None:
+            d.update(_table_location(anchor))
+        return d
+
+    @staticmethod
+    def _write_note_text(note, string):
+        """Replace a note's text; "\\n" starts a new paragraph inside the note."""
+        c = note.createTextCursor()
+        c.gotoStart(False)
+        c.gotoEnd(True)
+        c.setString("")
+        for k, line in enumerate(string.split("\n")):
+            if k:
+                note.insertControlCharacter(c, PARAGRAPH_BREAK, False)
+            if line:
+                run = note.createTextCursorByRange(c.getEnd())
+                run.setString(line)
+                c = note.createTextCursorByRange(run.getEnd())
+
+    def _pick_notes(self, doc, kind, numbers):
+        notes = self._notes(doc, kind)
+        if not notes:
+            raise ValueError(f"the document has no {kind}s")
+        if numbers == "all":
+            return list(enumerate(notes, 1))
+        if isinstance(numbers, int) and not isinstance(numbers, bool):
+            numbers = [numbers]
+        if not isinstance(numbers, list) or not numbers:
+            raise ValueError("number must be a 1-based note number, a list of them, or 'all'")
+        out = []
+        for n in numbers:
+            if isinstance(n, bool) or not isinstance(n, int) or n == 0 or not -len(notes) <= n <= len(notes):
+                raise ValueError(f"{kind} number {n!r} out of range: the document has {len(notes)} (1-{len(notes)})")
+            k = n - 1 if n > 0 else len(notes) + n
+            if all(k + 1 != m for m, _ in out):
+                out.append((k + 1, notes[k]))
+        return sorted(out, key=lambda t: t[0])
+
+    def list_notes(self, args):
+        doc = self._doc(args["doc_id"])
+        kind = self._note_kind(args.get("kind") or "all", allow_all=True)
+        paras = _paragraphs(doc)
+        out = {}
+        for k in ("footnote", "endnote"):
+            if kind in (k, "all"):
+                out[k + "s"] = [self._describe_note(doc, paras, k, n, note)
+                                for n, note in enumerate(self._notes(doc, k), 1)]
+        return out
+
+    def insert_note(self, args):
+        doc = self._doc(args["doc_id"])
+        kind = self._note_kind(args.get("kind"))
+        string = args.get("text")
+        if not isinstance(string, str) or not string.strip():
+            raise ValueError("text must be the note's (non-empty) text")
+        label = args.get("label")
+        if label is not None and not isinstance(label, str):
+            raise ValueError("label must be a string (a custom mark such as '*'); omit it for automatic numbering")
+        position = args.get("position") or "after"
+        if position not in ("after", "before"):
+            raise ValueError("position must be 'after' or 'before' the target text")
+        ranges = self._target_ranges(doc, args, "para")
+        created = []
+        with _undo_group(doc, f"lo-mcp: insert {kind}"):
+            for r in ranges:
+                text = r.getText()
+                point = text.createTextCursorByRange(r.getEnd() if position == "after" else r.getStart())
+                note = doc.createInstance(self._NOTE_SERVICES[kind])
+                if label:
+                    note.setLabel(label)
+                text.insertTextContent(point, note, False)
+                self._write_note_text(note, string)
+                created.append(note.ReferenceId)
+        paras = _paragraphs(doc)
+        notes = self._notes(doc, kind)
+        return {
+            "applied": True,
+            "inserted": [self._describe_note(doc, paras, kind, n, note)
+                         for n, note in enumerate(notes, 1) if note.ReferenceId in created],
+            f"{kind}_count": len(notes),
+        }
+
+    def edit_note(self, args):
+        doc = self._doc(args["doc_id"])
+        kind = self._note_kind(args.get("kind"))
+        string, label = args.get("text"), args.get("label")
+        if string is None and label is None:
+            raise ValueError("nothing to change: pass text and/or label")
+        if string is not None and (not isinstance(string, str) or not string.strip()):
+            raise ValueError("text must be non-empty (use delete_notes to remove a note)")
+        if label is not None and not isinstance(label, str):
+            raise ValueError("label must be a string; '' returns to automatic numbering")
+        n = args.get("number")
+        if isinstance(n, bool) or not isinstance(n, int):
+            raise ValueError("number must be the 1-based note number shown by list_notes")
+        ((number, note),) = self._pick_notes(doc, kind, [n])
+        with _undo_group(doc, f"lo-mcp: edit {kind}"):
+            if label is not None:
+                note.setLabel(label)
+            if string is not None:
+                self._write_note_text(note, string)
+        return {"applied": True, "note": self._describe_note(doc, _paragraphs(doc), kind, number, note)}
+
+    def delete_notes(self, args):
+        doc = self._doc(args["doc_id"])
+        kind = self._note_kind(args.get("kind"))
+        picked = self._pick_notes(doc, kind, args.get("numbers"))
+        with _undo_group(doc, f"lo-mcp: delete {kind}s"):
+            for _, note in reversed(picked):
+                note.getAnchor().getText().removeTextContent(note)
+        return {"applied": True, "deleted": [n for n, _ in picked], f"{kind}_count": len(self._notes(doc, kind))}
+
+    # ------------------------------------------------------------------
+    # indexes: tables of contents, alphabetical and other indexes
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _indexes(doc):
+        coll = doc.getDocumentIndexes()
+        return [coll.getByIndex(i) for i in range(coll.getCount())]
+
+    def _pick_index(self, doc, ref):
+        indexes = self._indexes(doc)
+        if not indexes:
+            raise ValueError("the document has no indexes (tables of contents, ...); create one with insert_index")
+        names = [ix.getName() for ix in indexes]
+        if ref is None:
+            if len(indexes) == 1:
+                return 1, indexes[0]
+            raise ValueError(f"the document has {len(indexes)} indexes ({names}); say which with index=<name or number>")
+        if isinstance(ref, int) and not isinstance(ref, bool):
+            if not 1 <= ref <= len(indexes):
+                raise ValueError(f"index number {ref} out of range: the document has {len(indexes)} (1-{len(indexes)})")
+            return ref, indexes[ref - 1]
+        if isinstance(ref, str):
+            for k, ix in enumerate(indexes, 1):
+                if ix.getName() == ref:
+                    return k, ix
+            for k, ix in enumerate(indexes, 1):
+                if ref.casefold() in (ix.getName().casefold(), (ix.Title or "").casefold()):
+                    return k, ix
+        raise ValueError(f"no index {ref!r}; the document has {names}")
+
+    def _describe_index(self, doc, paras, number, ix, styles, max_entries=30):
+        kind = lof.index_kind_of(ix)
+        d = {"number": number, "name": ix.getName(), "kind": kind}
+        info = ix.getPropertySetInfo()
+        for opt, (prop, _, kinds) in lof.INDEX_OPTIONS.items():
+            if kind in kinds and info.hasPropertyByName(prop):
+                d[opt] = ix.getPropertyValue(prop)
+        if kind in lof.INDEX_SPECIAL_OPTIONS["from_styles"] and info.hasPropertyByName("LevelParagraphStyles"):
+            if ix.CreateFromLevelParagraphStyles:
+                lps = ix.LevelParagraphStyles
+                d["from_styles"] = {
+                    str(k + 1): [styles.display("ParagraphStyles", n) for n in lps.getByIndex(k)]
+                    for k in range(lps.getCount()) if lps.getByIndex(k)
+                }
+            else:
+                d["from_styles"] = None
+        if kind in lof.INDEX_SPECIAL_OPTIONS["hyperlinks"]:
+            d["hyperlinks"] = self._index_has_hyperlinks(ix)
+        try:
+            anchor = ix.getAnchor()
+            first = _body_index(doc, paras, anchor)
+            last = _body_index(doc, paras, anchor.getEnd())
+        except Exception:
+            first = last = None
+        if first is not None and last is not None:
+            d["paragraph_range"] = [first, last]
+            body = [paras[k].getString() for k in range(first, last + 1)]
+            if body and d.get("title") and body[0] == d["title"]:
+                body = body[1:]
+            d["entry_count"] = len([e for e in body if e])
+            d["entries"] = [e for e in body if e][:max_entries]
+        return d
+
+    @staticmethod
+    def _index_has_hyperlinks(ix):
+        try:
+            lf = ix.LevelFormat
+            if lf.getCount() < 2:
+                return False
+            return any(pv.Name == "TokenType" and pv.Value == "TokenHyperlinkStart"
+                       for token in lf.getByIndex(1) for pv in token)
+        except Exception:
+            return None
+
+    @staticmethod
+    def _set_hyperlinks(ix, enable):
+        lf = ix.LevelFormat
+        for lvl in range(1, lf.getCount()):
+            tokens = [{pv.Name: pv.Value for pv in token} for token in lf.getByIndex(lvl)]
+            new = lof.with_hyperlink_tokens(tokens, enable)
+            seq = tuple(tuple(_prop(k, v) for k, v in token.items()) for token in new)
+            uno.invoke(lf, "replaceByIndex", (lvl, uno.Any("[][]com.sun.star.beans.PropertyValue", seq)))
+
+    @staticmethod
+    def _set_level_styles(ix, level_styles):
+        lps = ix.LevelParagraphStyles
+        for k in range(min(lps.getCount(), lof.MAX_INDEX_LEVEL)):
+            names = tuple(level_styles.get(k + 1, ()))
+            uno.invoke(lps, "replaceByIndex", (k, uno.Any("[]string", names)))
+
+    def _configure_index(self, ix, plan, level_styles, hyperlinks):
+        info = ix.getPropertySetInfo()
+        for op in plan:
+            if op[0] == "set" and not info.hasPropertyByName(op[1]):
+                raise ValueError(f"this LibreOffice version doesn't support {op[1]} on this kind of index")
+        lof.apply_plan(ix, plan)
+        if level_styles is not None:
+            self._set_level_styles(ix, level_styles)
+        if hyperlinks is not None:
+            self._set_hyperlinks(ix, hyperlinks)
+
+    @staticmethod
+    def _index_options(args):
+        return {k: args[k] for k in lof.INDEX_OPTION_KEYS if args.get(k) is not None}
+
+    def list_indexes(self, args):
+        doc = self._doc(args["doc_id"])
+        styles = lof.StyleNames(doc)
+        paras = _paragraphs(doc)
+        return {"indexes": [self._describe_index(doc, paras, k, ix, styles)
+                            for k, ix in enumerate(self._indexes(doc), 1)]}
+
+    def insert_index(self, args):
+        doc = self._doc(args["doc_id"])
+        styles = lof.StyleNames(doc)
+        kind = lof.check_index_kind(args.get("kind") or "toc")
+        opts = self._index_options(args)
+        if kind == "toc":
+            # A TOC created through the API starts from marks only; Writer's
+            # own Insert > Table of Contents builds it from the headings.
+            opts.setdefault("from_outline", True)
+        plan, level_styles, hyperlinks = lof.index_plan(kind, opts, styles)
+        after, before = args.get("after_paragraph"), args.get("before_paragraph")
+        if after is not None and before is not None:
+            raise ValueError("use after_paragraph or before_paragraph, not both")
+        paras = _paragraphs(doc)
+        n = len(paras)
+        for name, v in (("after_paragraph", after), ("before_paragraph", before)):
+            if v is not None and (isinstance(v, bool) or not isinstance(v, int) or not -n <= v < n):
+                raise ValueError(f"{name} {v!r} out of range; document has {n} paragraphs")
+        if after is not None and after % n + 1 < n:
+            after, before = None, after % n + 1
+        for v in (before,):
+            if v is not None and self._index_name(paras[v % n]):
+                raise ValueError(f"paragraph {v % n} is inside an index; pick a position outside it")
+
+        ix = doc.createInstance(lof.INDEX_KINDS[kind])
+        text = doc.getText()
+        with _undo_group(doc, "lo-mcp: insert index"):
+            if before is not None:
+                # An empty paragraph to hold the index, so no existing
+                # paragraph is split or absorbed.
+                target = paras[before % n]
+                cur = text.createTextCursorByRange(target.getStart())
+                text.insertControlCharacter(cur, PARAGRAPH_BREAK, False)
+                holder = _paragraphs(doc)[before % n]
+            else:
+                cur = text.createTextCursor()
+                cur.gotoEnd(False)
+                text.insertControlCharacter(cur, PARAGRAPH_BREAK, False)
+                holder = _paragraphs(doc)[-1]
+            lof.apply_plan(holder, lof.NEW_PARAGRAPH_RESET + [lof._set("ParaStyleName", lof.DEFAULT_PARAGRAPH_STYLE)])
+            if lof.list_style_of(holder)[1]:
+                holder.NumberingStyleName = ""
+            point = text.createTextCursorByRange(holder.getStart())
+            text.insertTextContent(point, ix, False)
+            self._configure_index(ix, plan, level_styles, hyperlinks)
+            ix.update()
+            self._drop_holder(doc, ix)
+        paras = _paragraphs(doc)
+        number = next(k for k, other in enumerate(self._indexes(doc), 1) if other.getName() == ix.getName())
+        return {"applied": True, "index": self._describe_index(doc, paras, number, ix, styles)}
+
+    def _drop_holder(self, doc, ix):
+        """Remove the empty helper paragraph left right after a new index,
+        unless it's the document's last paragraph (a document can't end
+        inside a section)."""
+        try:
+            text = doc.getText()
+            anchor = ix.getAnchor()
+            c = text.createTextCursorByRange(anchor.getEnd())
+            if not c.goRight(1, False):
+                return
+            paras = _paragraphs(doc)
+            k = _body_index(doc, paras, c)
+            if k is None or k + 1 >= len(paras):
+                return
+            p = paras[k]
+            if p.getString() or self._index_name(p) or self._section_name(p):
+                return
+            if self._keep_empty_reason(p):
+                return
+            d = text.createTextCursorByRange(p.getStart())
+            d.gotoRange(paras[k + 1].getStart(), True)
+            if self._section_name(paras[k + 1]) is None:
+                d.setString("")
+        except Exception:
+            logger.warning("could not drop the helper paragraph after a new index: %s", traceback.format_exc())
+
+    def modify_index(self, args):
+        doc = self._doc(args["doc_id"])
+        styles = lof.StyleNames(doc)
+        number, ix = self._pick_index(doc, args.get("index"))
+        kind = lof.index_kind_of(ix)
+        opts = self._index_options(args)
+        if not opts:
+            raise ValueError(f"nothing to change: pass at least one of {sorted(lof.INDEX_OPTION_KEYS)}")
+        plan, level_styles, hyperlinks = lof.index_plan(kind, opts, styles)
+        with _undo_group(doc, "lo-mcp: modify index"):
+            self._configure_index(ix, plan, level_styles, hyperlinks)
+            ix.update()
+        return {"applied": True, "index": self._describe_index(doc, _paragraphs(doc), number, ix, styles)}
+
+    def update_indexes(self, args):
+        doc = self._doc(args["doc_id"])
+        styles = lof.StyleNames(doc)
+        if args.get("index") is not None:
+            picked = [self._pick_index(doc, args["index"])]
+        else:
+            picked = list(enumerate(self._indexes(doc), 1))
+        with _undo_group(doc, "lo-mcp: update indexes"):
+            for _, ix in picked:
+                ix.update()
+        paras = _paragraphs(doc)
+        return {"updated": [self._describe_index(doc, paras, k, ix, styles, max_entries=10) for k, ix in picked]}
+
+    def delete_index(self, args):
+        doc = self._doc(args["doc_id"])
+        number, ix = self._pick_index(doc, args.get("index"))
+        name = ix.getName()
+        with _undo_group(doc, "lo-mcp: delete index"):
+            ix.getAnchor().getText().removeTextContent(ix)
+        return {"applied": True, "deleted": name, "index_count": len(self._indexes(doc))}
+
+    # ---- index marks (entries of alphabetical / user indexes, extra TOC entries)
+
+    def _walk_paragraphs(self, doc):
+        """(paragraph, body index or None, table location) for body text and table cells, in order."""
+        i = 0
+        for el in _iter_enum(doc.getText().createEnumeration()):
+            if _supports(el, "com.sun.star.text.Paragraph"):
+                yield el, i, {}
+                i += 1
+            elif _supports(el, "com.sun.star.text.TextTable"):
+                for cell_name in el.getCellNames():
+                    cell = el.getCellByName(cell_name)
+                    for p in _iter_enum(cell.createEnumeration()):
+                        if _supports(p, "com.sun.star.text.Paragraph"):
+                            yield p, None, {"table": el.getName(), "cell": cell_name}
+
+    def _marks(self, doc, kind=None):
+        out = []
+        for para, i, loc in self._walk_paragraphs(doc):
+            for portion in _iter_enum(para.createEnumeration()):
+                if getattr(portion, "TextPortionType", None) != "DocumentIndexMark":
+                    continue
+                if not (portion.IsCollapsed or portion.IsStart):
+                    continue
+                mark = portion.DocumentIndexMark
+                mk = lof.mark_kind_of(mark)
+                if kind not in (None, "all") and mk != kind:
+                    continue
+                out.append((mark, mk, i, loc))
+        return out
+
+    @staticmethod
+    def _describe_mark(number, mark, kind, i, loc):
+        d = {"number": number, "kind": kind}
+        try:
+            d["text"] = mark.getAnchor().getString()
+        except Exception:
+            d["text"] = ""
+        try:
+            d["entry"] = mark.getMarkEntry() or d["text"]
+        except Exception:
+            pass
+        info = mark.getPropertySetInfo()
+        for key, prop in (("alternative_text", "AlternativeText"), ("key1", "PrimaryKey"),
+                          ("key2", "SecondaryKey"), ("main_entry", "IsMainEntry"),
+                          ("level", "Level"), ("user_index_name", "UserIndexName")):
+            if info.hasPropertyByName(prop):
+                v = mark.getPropertyValue(prop)
+                if v not in ("", None) or key in ("main_entry", "level"):
+                    d[key] = v
+        d["paragraph_index"] = i
+        d.update(loc)
+        try:
+            d["context"] = _context(mark.getAnchor())
+        except Exception:
+            pass
+        return d
+
+    def list_index_marks(self, args):
+        doc = self._doc(args["doc_id"])
+        kind = args.get("kind") or "all"
+        if kind != "all" and kind not in lof.MARK_KINDS:
+            raise ValueError(f"kind must be one of {list(lof.MARK_KINDS) + ['all']}")
+        marks = self._marks(doc, kind)
+        return {"mark_count": len(marks),
+                "marks": [self._describe_mark(k, *m) for k, m in enumerate(marks, 1)]}
+
+    def insert_index_mark(self, args):
+        doc = self._doc(args["doc_id"])
+        kind = args.get("kind") or "alphabetical"
+        if kind not in lof.MARK_KINDS:
+            raise ValueError(f"kind must be one of {list(lof.MARK_KINDS)}, got {kind!r}")
+        entry = args.get("entry")
+        if entry is not None and (not isinstance(entry, str) or not entry.strip()):
+            raise ValueError("entry must be non-empty text (omit it to index the target text itself)")
+        props = []
+        for key, prop, kinds in (("key1", "PrimaryKey", ("alphabetical",)),
+                                 ("key2", "SecondaryKey", ("alphabetical",)),
+                                 ("main_entry", "IsMainEntry", ("alphabetical",)),
+                                 ("level", "Level", ("toc", "user")),
+                                 ("user_index_name", "UserIndexName", ("user",))):
+            v = args.get(key)
+            if v is None:
+                continue
+            if kind not in kinds:
+                raise ValueError(f"{key} does not apply to a {kind} mark (only to: {', '.join(kinds)})")
+            if key == "level":
+                v = lof._check_index_level(v, "level")
+            elif key == "main_entry":
+                if not isinstance(v, bool):
+                    raise ValueError("main_entry must be true or false")
+            elif not isinstance(v, str) or not v.strip():
+                raise ValueError(f"{key} must be non-empty text")
+            props.append((prop, v))
+        if args.get("key2") and not args.get("key1"):
+            raise ValueError("key2 needs key1")
+        ranges = self._target_ranges(doc, args, "write")
+        with _undo_group(doc, "lo-mcp: insert index mark"):
+            for r in ranges:
+                mark = doc.createInstance(lof.MARK_KINDS[kind])
+                for prop, v in props:
+                    mark.setPropertyValue(prop, v)
+                text = r.getText()
+                if entry is not None:
+                    # an entry that differs from the text: a point mark at the start
+                    mark.AlternativeText = entry
+                    text.insertTextContent(text.createTextCursorByRange(r.getStart()), mark, False)
+                else:
+                    # the mark spans the text, which becomes the entry
+                    text.insertTextContent(text.createTextCursorByRange(r), mark, True)
+        return {"applied": True, "inserted": len(ranges), "texts": [r.getString()[:80] for r in ranges[:20]],
+                "hint": "run update_indexes so the indexes show the new entries"}
+
+    def delete_index_marks(self, args):
+        doc = self._doc(args["doc_id"])
+        kind = args.get("kind") or "all"
+        marks = self._marks(doc, kind)
+        numbers = args.get("numbers")
+        if numbers == "all":
+            picked = list(enumerate(marks, 1))
+        else:
+            if isinstance(numbers, int) and not isinstance(numbers, bool):
+                numbers = [numbers]
+            if not isinstance(numbers, list) or not numbers:
+                raise ValueError("numbers must be a mark number from list_index_marks, a list of them, or 'all'")
+            picked = []
+            for n in numbers:
+                if isinstance(n, bool) or not isinstance(n, int) or not 1 <= n <= len(marks):
+                    raise ValueError(f"mark number {n!r} out of range: there are {len(marks)} (list_index_marks"
+                                     + ("" if kind == "all" else f" kind={kind!r}") + ")")
+                picked.append((n, marks[n - 1]))
+        with _undo_group(doc, "lo-mcp: delete index marks"):
+            for _, (mark, *_rest) in reversed(picked):
+                mark.getAnchor().getText().removeTextContent(mark)
+        return {"applied": True, "deleted": sorted({n for n, _ in picked}),
+                "hint": "run update_indexes so the indexes drop the removed entries"}
+
+    # ------------------------------------------------------------------
     # styles
     # ------------------------------------------------------------------
 
@@ -1399,6 +2153,20 @@ _OPS = {
         "insert_content",
         "undo",
         "redo",
+        "remove_breaks",
+        "delete_paragraphs",
+        "list_notes",
+        "insert_note",
+        "edit_note",
+        "delete_notes",
+        "list_indexes",
+        "insert_index",
+        "modify_index",
+        "update_indexes",
+        "delete_index",
+        "list_index_marks",
+        "insert_index_mark",
+        "delete_index_marks",
     )
 }
 
@@ -1449,20 +2217,99 @@ class RequestHandler(http.server.BaseHTTPRequestHandler):
 _server = None
 _server_thread = None
 
+_MESSAGES = {
+    "it": {
+        "started": ("Assistente AI collegato",
+                    "Il collegamento è attivo: l'assistente AI può ora leggere e modificare "
+                    "i documenti di Writer aperti.\n\nIndirizzo locale: {address} (solo da questo computer)."),
+        "already_on": ("Assistente AI collegato",
+                       "Il collegamento era già attivo.\n\nIndirizzo locale: {address}."),
+        "stopped": ("Assistente AI scollegato",
+                    "Il collegamento è disattivato: l'assistente AI non può più accedere ai documenti."),
+        "already_off": ("Assistente AI scollegato", "Il collegamento era già disattivato."),
+        "status_on": ("Stato del collegamento",
+                      "● Attivo\n\nL'assistente AI può leggere e modificare i documenti di Writer aperti.\n"
+                      "Indirizzo locale: {address} (solo da questo computer)."),
+        "status_off": ("Stato del collegamento",
+                       "○ Non attivo\n\nScegli Assistente AI › Attiva il collegamento con l'assistente per consentirgli "
+                       "di lavorare sui documenti."),
+        "failed": ("Impossibile attivare il collegamento",
+                   "Il collegamento non è stato attivato: {error}\n\nForse la porta {address} è già usata "
+                   "da un'altra istanza di LibreOffice."),
+    },
+    "en": {
+        "started": ("AI Assistant connected",
+                    "The connection is on: the AI assistant can now read and edit the open Writer "
+                    "documents.\n\nLocal address: {address} (this computer only)."),
+        "already_on": ("AI Assistant connected", "The connection was already on.\n\nLocal address: {address}."),
+        "stopped": ("AI Assistant disconnected",
+                    "The connection is off: the AI assistant can no longer reach your documents."),
+        "already_off": ("AI Assistant disconnected", "The connection was already off."),
+        "status_on": ("Connection Status",
+                      "● Connected\n\nThe AI assistant can read and edit the open Writer documents.\n"
+                      "Local address: {address} (this computer only)."),
+        "status_off": ("Connection Status",
+                       "○ Not connected\n\nChoose AI Assistant › Connect the AI Assistant to let it work "
+                       "on your documents."),
+        "failed": ("Could not connect",
+                   "The connection could not be turned on: {error}\n\nPort {address} may already be in use "
+                   "by another LibreOffice instance."),
+    },
+}
+
 
 class LoMcpExtension(unohelper.Base, XJobExecutor, XJob, XServiceInfo):
     def __init__(self, ctx):
         self.ctx = ctx
 
     def trigger(self, args):
-        """XJobExecutor: manual start/stop from the Tools > lo-mcp menu."""
+        """XJobExecutor: the "AI Assistant" menu (Addons.xcu). Unlike the
+        silent auto-start, a menu choice always answers with a short note."""
         try:
             if args == "start":
+                was_running = _server is not None
                 self._start()
+                self._notify("already_on" if was_running else "started")
             elif args == "stop":
+                was_running = _server is not None
                 self._stop()
+                self._notify("stopped" if was_running else "already_off")
+            elif args == "status":
+                self._notify("status_on" if _server is not None else "status_off")
+        except OSError as e:
+            logger.error(traceback.format_exc())
+            self._notify("failed", error=str(e), kind="error")
         except Exception:
             logger.error(traceback.format_exc())
+
+    def _ui_language(self):
+        try:
+            cp = self.ctx.ServiceManager.createInstanceWithContext(
+                "com.sun.star.configuration.ConfigurationProvider", self.ctx)
+            access = cp.createInstanceWithArguments(
+                "com.sun.star.configuration.ConfigurationAccess",
+                (_prop("nodepath", "/org.openoffice.Setup/L10N"),))
+            return (access.getByName("ooLocale") or "en").split("-")[0].lower()
+        except Exception:
+            return "en"
+
+    def _notify(self, key, error="", kind="info"):
+        lang = "it" if self._ui_language() == "it" else "en"
+        title, text = _MESSAGES[lang][key]
+        text = text.format(address=f"{HOST}:{PORT}", error=error)
+        try:
+            smgr = self.ctx.ServiceManager
+            desktop = smgr.createInstanceWithContext("com.sun.star.frame.Desktop", self.ctx)
+            frame = desktop.getCurrentFrame()
+            if frame is None:
+                return
+            toolkit = smgr.createInstanceWithContext("com.sun.star.awt.Toolkit", self.ctx)
+            box_type = uno.Enum("com.sun.star.awt.MessageBoxType", "ERRORBOX" if kind == "error" else "INFOBOX")
+            box = toolkit.createMessageBox(frame.getContainerWindow(), box_type, 1, title, text)  # 1 = BUTTONS_OK
+            box.execute()
+            box.dispose()
+        except Exception:
+            logger.warning("could not show the message box: %s", traceback.format_exc())
 
     def execute(self, args):
         """XJob: auto-start on the OnStartApp/onFirstVisibleTask events

@@ -34,8 +34,11 @@ connecting to the AICopilot addon running inside FreeCAD.
    (or Tools › Extension Manager › Add… and pick `dist/lo-mcp.oxt`).
    Upgrading works the same way; `unopkg list` shows the installed version.
 2. Launch (or restart) LibreOffice.
-3. In LibreOffice: **lo-mcp menu > Start Server**. This opens
-   `127.0.0.1:8794` — local-only, only listens while you've started it.
+3. The server starts with LibreOffice. The **AI Assistant** menu
+   (**Assistente AI** in an Italian UI) turns it on and off — *Connect the
+   AI Assistant* / *Disconnect the AI Assistant* — and *Connection Status…*
+   says whether it's listening. It uses
+   `127.0.0.1:8794` — local-only, only listening while connected.
    No real authentication, but POSTs must carry an `X-Lo-Mcp-Client` header,
    which forces browsers to CORS-preflight cross-origin requests; since the
    server never answers with `Access-Control-Allow-Origin`, that preflight
@@ -59,6 +62,9 @@ or the server wasn't started, it says so.
 | Paragraphs | `format_paragraph`, `set_paragraph_style` |
 | Lists | `set_list`, `modify_list`, `remove_list` |
 | Inserting | `insert_content`, `insert_markdown`, `insert_text`, `insert_table`, `find_and_replace` |
+| Breaks & paragraphs | `remove_breaks`, `delete_paragraphs` |
+| Footnotes & endnotes | `list_notes`, `insert_note`, `edit_note`, `delete_notes` |
+| Indexes | `list_indexes`, `insert_index`, `modify_index`, `update_indexes`, `delete_index`, `list_index_marks`, `insert_index_mark`, `delete_index_marks` |
 | Other | `select_text`, `undo`, `redo` |
 
 Every document tool takes a `doc_id` from `list_documents` /
@@ -69,8 +75,9 @@ in detail; this section is the overview.
 ### Targeting existing text
 
 `format_text`, `get_text_format`, `format_paragraph`,
-`get_paragraph_format`, `set_list`, `modify_list`, `remove_list` and
-`select_text` all take **one** of:
+`get_paragraph_format`, `set_list`, `modify_list`, `remove_list`,
+`remove_breaks`, `delete_paragraphs`, `insert_note`, `insert_index_mark`
+and `select_text` all take **one** of:
 
 - `search` — literal text (or `regex=true`), case-sensitive unless
   `match_case=false`, optionally `whole_words=true`, plus `occurrence`:
@@ -159,6 +166,54 @@ nested `-`/`1.` lists, `>` quotes, fenced code, `---` rules, and
 `\pagebreak`. No Markdown markers end up in the document. Tables and
 images are not converted.
 
+### Paragraph and line breaks — `remove_breaks` / `delete_paragraphs`
+
+`remove_breaks` joins the target's paragraphs into one, exactly like
+pressing Delete at the end of each: the first paragraph keeps its style,
+list and formatting, and the joined text keeps its character formatting.
+A single-paragraph target joins it with the next one. `breaks="line"`
+removes manual line breaks (Shift+Enter) instead, keeping paragraphs
+apart; `"all"` does both. `separator` is `space` (default — never
+doubles an existing space), `none`, `line_break`, or any literal text.
+It refuses to join across a table, a section boundary or an index.
+
+`delete_paragraphs` removes whole paragraphs (text and break); the
+following paragraph keeps its own formatting. `empty_only=true` with no
+target deletes every empty paragraph in the document, skipping (and
+reporting) empty ones that hold an image, field, note or page break.
+
+### Footnotes and endnotes
+
+Native Writer notes, numbered by Writer. `insert_note` anchors the mark
+after the target text (or `position="before"`), optionally with a custom
+`label` such as `*`; `"\n"` in the text starts a new paragraph inside the
+note. `list_notes` gives each note its `number` (position among notes of
+its kind), displayed `label`, text, context and paragraph; `edit_note`
+and `delete_notes` take that number. Note text is also reachable by
+`find_text`, `format_text` and `find_and_replace`.
+
+### Indexes
+
+`insert_index` creates a table of contents (`toc`, the default — built
+from the headings like Writer's own), or an `alphabetical`, `user`,
+`illustrations`, `tables`, `objects` or `bibliography` index, at the end
+or at `after_paragraph` / `before_paragraph`. Settings: `title`,
+`levels`, `from_outline`, `from_marks`, `from_styles` (`{"1": ["Title"]}`),
+`hyperlinks`, `chapter_only`, `protected`, `caption_category`,
+`user_index_name`, and the alphabetical options (`combine_entries`,
+`case_sensitive`, `alphabetical_separators`, `keys_as_entries`,
+`capitalize`); one that doesn't apply to the kind is refused.
+`modify_index` changes them and regenerates, `update_indexes` refreshes
+one or all (after editing headings or marks), `delete_index` removes one.
+Indexes are referred to by name, title or number from `list_indexes`,
+which also reports each index's paragraph range and entries. Index
+paragraphs are generated, so the text tools refuse to join or delete them.
+
+`insert_index_mark` marks the target text as an index entry (optionally
+with its own `entry` text, `key1`/`key2`, `main_entry`, or a `level` for
+toc/user marks) without changing the text; `list_index_marks` and
+`delete_index_marks` manage them.
+
 ### Undo
 
 Each editing tool call is exactly one entry in Writer's Edit › Undo list
@@ -193,8 +248,9 @@ uv run pytest
   `tests/test_markdown.py` run anywhere: they exercise the document
   registry, value parsers, the block planner and the Markdown converter
   against stand-ins for the UNO modules (`tests/conftest.py`).
-- `tests/test_writer_roundtrip.py` and `tests/test_formatting_integration.py`
-  need LibreOffice running with the server started and skip otherwise.
+- `tests/test_writer_roundtrip.py`, `tests/test_formatting_integration.py`
+  and `tests/test_structure_integration.py` need LibreOffice running with
+  the server started and skip otherwise.
   The formatting suite works on copies of `tests/fixtures/sample.odt`
   (regenerate with `uv run python tests/fixtures/make_sample_odt.py`) and
   looks localized style names up via `get_styles`, so it passes whatever
