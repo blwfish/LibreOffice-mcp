@@ -2,8 +2,9 @@
 <description xmlns="http://openoffice.org/extensions/description/2006"
              xmlns:xlink="http://www.w3.org/1999/xlink">
     <identifier value="net.blw.lomcp"/>
-    <version value="0.1.0"/>
+    <version value="0.4.0"/>
     <display-name>
-        <name lang="en">lo-mcp</name>
+        <name lang="en">AI Assistant for Writer (lo-mcp)</name>
+        <name lang="it">Assistente AI per Writer (lo-mcp)</name>
     </display-name>
 </description>

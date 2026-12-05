@@ -1,12 +1,15 @@
 """End-to-end test against the real lo-mcp LibreOffice extension.
 
 Requires LibreOffice to be running with the lo-mcp extension installed and
-its server started (lo-mcp menu > Start Server). Skipped automatically if
+its server started (AI Assistant menu > Connect the AI Assistant). Skipped automatically if
 the extension isn't reachable.
 """
 
 import json
 import os
+import subprocess
+import sys
+import time
 import urllib.error
 import urllib.request
 
@@ -162,7 +165,7 @@ def test_insert_table_rejects_degenerate_dimensions():
         with pytest.raises(Exception):
             lo.call("insert_table", {"doc_id": doc_id, "rows": 0, "cols": 2})
         with pytest.raises(Exception):
-            lo.call("insert_table", {"doc_id": doc_id, "rows": 2, "cols": 27})
+            lo.call("insert_table", {"doc_id": doc_id, "rows": 2, "cols": 65})
     finally:
         lo.call("close_document", {"doc_id": doc_id, "force": True})
 
@@ -291,3 +294,68 @@ def test_char_style_and_list_styles():
             lo.call("list_styles", {"doc_id": doc_id, "family": "NotARealFamily"})
     finally:
         lo.call("close_document", {"doc_id": doc_id, "force": True})
+
+
+def _find(doc_id):
+    return next((d for d in lo.call("list_documents")["documents"] if d["doc_id"] == doc_id), None)
+
+
+def test_list_documents_reports_title_path_and_active():
+    doc_id = lo.call("create_document")["doc_id"]
+    try:
+        entry = _find(doc_id)
+        assert entry is not None
+        assert entry["path"] is None  # never saved
+        assert entry["url"] == ""
+        assert entry["title"]  # e.g. "Untitled 3"
+        assert isinstance(entry["active"], bool)
+        assert sum(d["active"] for d in lo.call("list_documents")["documents"]) <= 1
+        # stable across calls
+        assert _find(doc_id)["title"] == entry["title"]
+    finally:
+        lo.call("close_document", {"doc_id": doc_id, "force": True})
+
+
+def test_open_document_reuses_already_open_document(tmp_path):
+    path = str(tmp_path / "reuse.odt")
+    doc_id = lo.call("create_document")["doc_id"]
+    try:
+        lo.call("save_document", {"doc_id": doc_id, "path": path})
+        result = lo.call("open_document", {"path": path})
+        assert result["doc_id"] == doc_id
+        assert result["reused"] is True
+        matching = [d for d in lo.call("list_documents")["documents"] if d["path"] == path]
+        assert len(matching) == 1
+        assert matching[0]["title"] == "reuse.odt"
+    finally:
+        lo.call("close_document", {"doc_id": doc_id, "force": True})
+    assert _find(doc_id) is None
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="opens the file through macOS LaunchServices")
+def test_detects_document_opened_outside_lo_mcp(tmp_path):
+    """Simulates the user opening a file by hand: hand it to the running
+    LibreOffice via `open -a`, never through lo-mcp, then expect it in
+    list_documents with a usable doc_id."""
+    path = str(tmp_path / "opened_by_hand.odt")
+    seed = lo.call("create_document")["doc_id"]
+    lo.call("insert_text", {"doc_id": seed, "text": "from the GUI"})
+    lo.call("save_document", {"doc_id": seed, "path": path})
+    lo.call("close_document", {"doc_id": seed})
+
+    subprocess.run(["open", "-a", os.environ.get("LO_MCP_APP", "LibreOffice"), path], check=True)
+    entry = None
+    deadline = time.monotonic() + 20
+    while entry is None and time.monotonic() < deadline:
+        entry = next((d for d in lo.call("list_documents")["documents"] if d["path"] == path), None)
+        if entry is None:
+            time.sleep(0.5)
+    assert entry is not None, "document opened outside lo-mcp never showed up in list_documents"
+    try:
+        assert entry["title"] == "opened_by_hand.odt"
+        assert lo.call("get_text", {"doc_id": entry["doc_id"]})["text"] == "from the GUI"
+        assert lo.call("open_document", {"path": path})["doc_id"] == entry["doc_id"]
+        ids = [d["doc_id"] for d in lo.call("list_documents")["documents"]]
+        assert ids.count(entry["doc_id"]) == 1
+    finally:
+        lo.call("close_document", {"doc_id": entry["doc_id"], "force": True})

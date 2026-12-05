@@ -10,7 +10,7 @@ import urllib.error
 import urllib.request
 
 DEFAULT_URL = "http://127.0.0.1:8794"
-TIMEOUT = 15
+TIMEOUT = 60  # a little longer than the extension's MAIN_THREAD_TIMEOUT
 
 
 class LoMcpError(RuntimeError):
@@ -45,7 +45,7 @@ def call(op: str, args: dict | None = None, base_url: str = DEFAULT_URL, timeout
     except (urllib.error.URLError, OSError, TimeoutError) as e:
         raise NotConnected(
             f"Cannot reach lo-mcp's LibreOffice extension at {base_url}. "
-            "Launch LibreOffice, then use the lo-mcp menu > Start Server."
+            "Launch LibreOffice, then use the AI Assistant menu > Connect the AI Assistant (Italian UI: Assistente AI > Attiva il collegamento con l'assistente)."
         ) from e
 
     if not payload.get("ok"):
