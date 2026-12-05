@@ -25,11 +25,11 @@ from contextlib import contextmanager
 
 import uno
 import unohelper
+from com.sun.star.awt import XCallback
 from com.sun.star.task import XJobExecutor
 from com.sun.star.task import XJob
 from com.sun.star.lang import XServiceInfo
 from com.sun.star.beans import PropertyValue
-from com.sun.star.awt.FontWeight import BOLD as FONT_WEIGHT_BOLD
 from com.sun.star.text.ControlCharacter import LINE_BREAK, PARAGRAPH_BREAK
 from com.sun.star.style.BreakType import PAGE_BEFORE as BREAK_PAGE_BEFORE
 
@@ -93,12 +93,6 @@ def _prop(name, value):
 def _iter_enum(enum):
     while enum.hasMoreElements():
         yield enum.nextElement()
-
-
-def _cell_name(row, col):
-    # UNO TextTable cell names are column-letter + 1-based row, e.g. "A1".
-    # Callers already reject cols > 26 before this runs.
-    return f"{chr(ord('A') + col)}{row + 1}"
 
 
 _BREAK_BEFORE_VALUES = {"none", "line", "paragraph", "page"}
@@ -383,12 +377,8 @@ _FILTERS = {
 class WriterOps:
     """Open Writer documents and the operations on them.
 
-    All calls arrive on the HTTP server's request thread, not the UNO
-    "main" thread. LibreOffice's UNO proxies serialize access via their own
-    bridge locking, so this is the same threading model LibreOffice's own
-    Basic IDE and other in-process automation use — fine for the simple
-    sequential text ops here, but not a guarantee for arbitrarily heavy
-    concurrent access.
+    Requests arrive on the HTTP server's thread, but every operation runs
+    on LibreOffice's main thread (see _MainThreadCall), one at a time.
     """
 
     def __init__(self, ctx):
@@ -612,38 +602,482 @@ class WriterOps:
         names = list(families.getByName(family).getElementNames())
         return {"family": family, "styles": sorted(names)}
 
+    # ------------------------------------------------------------------
+    # tables
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _tables(doc):
+        """Tables in document order: body tables first (in reading order),
+        then any others (in frames, headers, ...) in Writer's own order."""
+        out, seen = [], set()
+        for el in _iter_enum(doc.getText().createEnumeration()):
+            if _supports(el, "com.sun.star.text.TextTable"):
+                out.append(el)
+                seen.add(el.getName())
+        tt = doc.getTextTables()
+        for name in tt.getElementNames():
+            if name not in seen:
+                out.append(tt.getByName(name))
+        return out
+
+    def _pick_table(self, doc, ref):
+        tables = self._tables(doc)
+        if not tables:
+            raise ValueError("the document has no tables; create one with insert_table")
+        names = [t.getName() for t in tables]
+        if ref is None:
+            if len(tables) == 1:
+                return 1, tables[0]
+            raise ValueError(f"the document has {len(tables)} tables ({names}); say which with table=<name or number>")
+        if isinstance(ref, int) and not isinstance(ref, bool):
+            if not 1 <= ref <= len(tables):
+                raise ValueError(f"table number {ref} out of range: the document has {len(tables)} (1-{len(tables)})")
+            return ref, tables[ref - 1]
+        if isinstance(ref, str):
+            for k, t in enumerate(tables, 1):
+                if t.getName() == ref:
+                    return k, t
+            for k, t in enumerate(tables, 1):
+                if t.getName().casefold() == ref.strip().casefold():
+                    return k, t
+        raise ValueError(f"no table {ref!r}; the document has {names}")
+
+    @staticmethod
+    def _dims(table):
+        return table.getRows().getCount(), table.getColumns().getCount()
+
+    @staticmethod
+    def _is_irregular(table):
+        rows, cols = WriterOps._dims(table)
+        return len(table.getCellNames()) != rows * cols
+
+    @staticmethod
+    def _cell(table, row, col):
+        try:
+            return table.getCellByPosition(col, row)
+        except Exception:
+            return None
+
+    def _column_names(self, table):
+        _, cols = self._dims(table)
+        out = []
+        for c in range(cols):
+            cell = self._cell(table, 0, c)
+            out.append(lof.column_letters(cell.CellName) if cell is not None else None)
+        return out
+
+    def _grid(self, table, max_rows=None):
+        rows, cols = self._dims(table)
+        grid, formulas = [], {}
+        for r in range(rows if max_rows is None else min(rows, max_rows)):
+            line = []
+            for c in range(cols):
+                cell = self._cell(table, r, c)
+                if cell is None:
+                    line.append(None)  # merged away
+                    continue
+                line.append(cell.getString())
+                try:
+                    f = cell.getFormula()
+                    if f:
+                        formulas[cell.CellName] = f
+                except Exception:
+                    pass
+            grid.append(line)
+        return grid, formulas
+
+    def _table_position(self, doc, table):
+        """Index of the body paragraph right before the table, -1 if the
+        table opens the document, None if it isn't in the body text."""
+        before = -1
+        for el in _iter_enum(doc.getText().createEnumeration()):
+            if _supports(el, "com.sun.star.text.TextTable"):
+                if el.getName() == table.getName():
+                    return before
+            elif _supports(el, "com.sun.star.text.Paragraph"):
+                before += 1
+        return None
+
+    def _describe_table(self, doc, number, table, preview_rows=3):
+        rows, cols = self._dims(table)
+        d = {"number": number, "name": table.getName(), "rows": rows, "columns": cols,
+             "column_names": self._column_names(table)}
+        if self._is_irregular(table):
+            d["irregular"] = True  # merged or split cells
+        try:
+            d["repeat_header"] = bool(table.RepeatHeadline)
+            if table.RepeatHeadline:
+                d["header_rows"] = int(table.HeaderRowCount)
+        except Exception:
+            pass
+        pos = self._table_position(doc, table)
+        if pos is not None:
+            d["after_paragraph"] = pos
+        if preview_rows:
+            d["preview"], _ = self._grid(table, preview_rows)
+        return d
+
+    @staticmethod
+    def _write_cell(cell, value):
+        if value is None:
+            return
+        if isinstance(value, dict):
+            cell.setFormula(value["formula"])
+        elif isinstance(value, float):
+            cell.setValue(value)
+        else:
+            cell.setString(value)
+
+    def _write_block(self, table, data, row0, col0):
+        for i, line in enumerate(data):
+            for j, value in enumerate(line):
+                if value is None:
+                    continue
+                cell = self._cell(table, row0 + i, col0 + j)
+                if cell is None:
+                    raise ValueError(f"no cell at row {row0 + i}, column {col0 + j} (merged cells?)")
+                self._write_cell(cell, value)
+
+    @staticmethod
+    def _set_cell_style(cell, style):
+        for p in _iter_enum(cell.createEnumeration()):
+            if _supports(p, "com.sun.star.text.Paragraph"):
+                p.ParaStyleName = style
+
+    def _style_rows(self, table, styles, first, last, heading):
+        """Give rows first..last (inclusive) the Table Heading or Table Contents style."""
+        style = lof.TABLE_HEADING_STYLE if heading else lof.TABLE_CONTENTS_STYLE
+        if not styles.exists("ParagraphStyles", style):
+            return
+        _, cols = self._dims(table)
+        for r in range(first, last + 1):
+            for c in range(cols):
+                cell = self._cell(table, r, c)
+                if cell is not None:
+                    self._set_cell_style(cell, style)
+
+    @staticmethod
+    def _check_index(value, size, what, allow_end=False):
+        """0-based index (negative from the end); allow_end permits == size (append)."""
+        if isinstance(value, bool) or not isinstance(value, int):
+            raise ValueError(f"{what} must be a 0-based integer, got {value!r}")
+        hi = size if allow_end else size - 1
+        if value < 0:
+            value += size
+        if not 0 <= value <= hi:
+            raise ValueError(f"{what} {value} out of range: the table has {size} (0-{size - 1})")
+        return value
+
+    def _column_index(self, table, ref, what, allow_end=False):
+        """A column given as 0-based number or as its letter(s) in the cell names ('B')."""
+        _, cols = self._dims(table)
+        if isinstance(ref, str):
+            names = self._column_names(table)
+            if ref in names:
+                return names.index(ref)
+            if ref.isdigit():
+                ref = int(ref)
+            else:
+                raise ValueError(f"no column {ref!r}; columns are {names} (or 0-based numbers)")
+        return self._check_index(ref, cols, what, allow_end)
+
+    def _cell_position(self, table, name):
+        rows, cols = self._dims(table)
+        for r in range(rows):
+            for c in range(cols):
+                cell = self._cell(table, r, c)
+                if cell is not None and cell.CellName == name:
+                    return r, c
+        raise ValueError(f"no cell {name!r} in table {table.getName()!r}")
+
+    # ---- reading
+
+    def list_tables(self, args):
+        doc = self._doc(args["doc_id"])
+        return {"tables": [self._describe_table(doc, k, t) for k, t in enumerate(self._tables(doc), 1)]}
+
+    def get_table(self, args):
+        doc = self._doc(args["doc_id"])
+        number, table = self._pick_table(doc, args.get("table"))
+        limit = int(args.get("max_rows") or 500)
+        d = self._describe_table(doc, number, table, preview_rows=0)
+        d["cells"], formulas = self._grid(table, limit)
+        if formulas:
+            d["formulas"] = formulas
+        d["truncated"] = d["rows"] > limit
+        return d
+
+    # ---- creating and deleting tables
+
     def insert_table(self, args):
         doc = self._doc(args["doc_id"])
-        rows = int(args["rows"])
-        cols = int(args["cols"])
-        if rows < 1 or cols < 1:
-            raise ValueError(f"rows and cols must both be >= 1, got rows={rows} cols={cols}")
-        if cols > 26:
-            raise ValueError(f"insert_table supports at most 26 columns, got cols={cols}")
+        styles = lof.StyleNames(doc)
         data = args.get("data")
-        header = bool(args.get("header", False))
+        width = 0
+        if data is not None:
+            data, width = lof.check_table_data(data)
+        rows = args.get("rows")
+        cols = args.get("cols")
+        rows = len(data) if rows is None and data else rows
+        cols = width if cols is None and data else cols
+        for what, v in (("rows", rows), ("cols", cols)):
+            if isinstance(v, bool) or not isinstance(v, int) or v < 1:
+                raise ValueError(f"rows and cols must both be >= 1 (or come from data), got rows={rows} cols={cols}")
+        if cols > lof.MAX_TABLE_COLUMNS:
+            raise ValueError(f"a table can have at most {lof.MAX_TABLE_COLUMNS} columns, got cols={cols}")
+        if data:
+            data = [row[:cols] for row in data[:rows]]  # values beyond the table are ignored
+        header = args.get("header")
+        if header is not None and (isinstance(header, bool) is False):
+            raise ValueError("header must be true or false")
+        name = args.get("name")
+        if name is not None:
+            self._check_new_table_name(doc, name)
+        after, before = args.get("after_paragraph"), args.get("before_paragraph")
+        if after is not None and before is not None:
+            raise ValueError("use after_paragraph or before_paragraph, not both")
+        paras = _paragraphs(doc)
+        n = len(paras)
+        for what, v in (("after_paragraph", after), ("before_paragraph", before)):
+            if v is not None and (isinstance(v, bool) or not isinstance(v, int) or not -n <= v < n):
+                raise ValueError(f"{what} {v!r} out of range; document has {n} paragraphs")
+        if after is not None and after % n + 1 < n:
+            after, before = None, after % n + 1
+        if before is not None and self._index_name(paras[before % n]):
+            raise ValueError(f"paragraph {before % n} is inside an index; pick a position outside it")
 
         table = doc.createInstance("com.sun.star.text.TextTable")
         table.initialize(rows, cols)
         text = doc.getText()
-        cursor = text.createTextCursor()
-        cursor.gotoEnd(False)
-        text.insertTextContent(cursor, table, False)
+        with _undo_group(doc, "lo-mcp: insert table"):
+            if before is not None:
+                # At the very start of a paragraph Writer puts the table
+                # before it, without splitting it.
+                cursor = text.createTextCursorByRange(paras[before % n].getStart())
+            else:
+                # At the end: Writer splits there, so the document still ends
+                # with a (new, empty) paragraph after the table.
+                cursor = text.createTextCursor()
+                cursor.gotoEnd(False)
+            text.insertTextContent(cursor, table, False)
+            if name:
+                table.setName(name)
+            if data:
+                self._write_block(table, data, 0, 0)
+            if header:
+                self._style_rows(table, styles, 0, 0, heading=True)
+                table.RepeatHeadline = True
+                table.HeaderRowCount = 1
+        number = next(k for k, t in enumerate(self._tables(doc), 1) if t.getName() == table.getName())
+        d = self._describe_table(doc, number, table)
+        d["cols"] = d["columns"]  # older callers read "cols"
+        return d
 
+    @staticmethod
+    def _check_new_table_name(doc, name):
+        if not isinstance(name, str) or not name.strip() or any(ch in name for ch in " .\t\n"):
+            raise ValueError(f"table name must be non-empty, without spaces or dots, got {name!r}")
+        if doc.getTextTables().hasByName(name):
+            raise ValueError(f"there is already a table named {name!r}")
+
+    def delete_table(self, args):
+        doc = self._doc(args["doc_id"])
+        _, table = self._pick_table(doc, args.get("table"))
+        name = table.getName()
+        with _undo_group(doc, "lo-mcp: delete table"):
+            table.dispose()  # a table's getAnchor() is None: dispose() is how it's removed
+        return {"applied": True, "deleted": name, "table_count": len(self._tables(doc))}
+
+    def modify_table(self, args):
+        doc = self._doc(args["doc_id"])
+        styles = lof.StyleNames(doc)
+        number, table = self._pick_table(doc, args.get("table"))
+        name, header, repeat = args.get("name"), args.get("header"), args.get("repeat_header")
+        if name is None and header is None and repeat is None:
+            raise ValueError("nothing to change: pass name, header and/or repeat_header")
+        if name is not None and name != table.getName():
+            self._check_new_table_name(doc, name)
+        if header is not None and not isinstance(header, bool):
+            raise ValueError("header must be true or false")
+        rows, _ = self._dims(table)
+        if repeat is not None:
+            if repeat is True:
+                repeat = 1
+            if repeat is False:
+                repeat = 0
+            if isinstance(repeat, bool) or not isinstance(repeat, int) or not 0 <= repeat < rows:
+                raise ValueError(f"repeat_header must be true/false or a number of rows (0-{rows - 1})")
+        with _undo_group(doc, "lo-mcp: modify table"):
+            if name is not None and name != table.getName():
+                table.setName(name)
+            if header is not None:
+                self._style_rows(table, styles, 0, 0, heading=header)
+            if repeat is not None:
+                table.RepeatHeadline = repeat > 0
+                if repeat > 0:
+                    table.HeaderRowCount = repeat
+        return {"applied": True, "table": self._describe_table(doc, number, table)}
+
+    # ---- cells
+
+    def set_table_cells(self, args):
+        doc = self._doc(args["doc_id"])
+        number, table = self._pick_table(doc, args.get("table"))
+        cells, values = args.get("cells"), args.get("values")
+        if cells is None and values is None:
+            raise ValueError('pass cells={"B2": value, ...} and/or values=[[...], ...] (with start, default "A1")')
+        plan_cells = {}
+        if cells is not None:
+            if not isinstance(cells, dict) or not cells:
+                raise ValueError('cells must map cell names to values, e.g. {"B2": "testo", "C3": 12}')
+            known = set(table.getCellNames())
+            for cname, v in cells.items():
+                if cname not in known:
+                    raise ValueError(f"no cell {cname!r} in table {table.getName()!r} "
+                                     f"(it has {self._dims(table)[0]} rows x {self._dims(table)[1]} columns)")
+                plan_cells[cname] = lof.check_cell_value(v, f"cells[{cname!r}]")
+        block = None
+        if values is not None:
+            data, width = lof.check_table_data(values, "values")
+            start = args.get("start") or "A1"
+            r0, c0 = self._cell_position(table, start) if isinstance(start, str) else (None, None)
+            if r0 is None:
+                raise ValueError('start must be a cell name such as "A1"')
+            rows, cols = self._dims(table)
+            if r0 + len(data) > rows or c0 + width > cols:
+                raise ValueError(
+                    f"values from {start} need {r0 + len(data)} rows x {c0 + width} columns, but the table has "
+                    f"{rows} x {cols}; add rows/columns first (insert_table_rows / insert_table_columns)"
+                )
+            block = (data, r0, c0)
+        with _undo_group(doc, "lo-mcp: set table cells"):
+            for cname, v in plan_cells.items():
+                self._write_cell(table.getCellByName(cname), v)
+            if block:
+                self._write_block(table, *block)
+        written = len([v for v in plan_cells.values() if v is not None])
+        if block:
+            written += sum(1 for line in block[0] for v in line if v is not None)
+        return {"applied": True, "cells_written": written, "table": self._describe_table(doc, number, table)}
+
+    # ---- rows and columns
+
+    def _new_lines_data(self, args, count_key="count"):
+        data = args.get("data")
+        if data is not None:
+            data, width = lof.check_table_data(data)
+            if not data:
+                raise ValueError("data must contain at least one row")
+        count = args.get(count_key)
+        if count is None:
+            count = len(data) if data else 1
+        return lof.check_count(count), data
+
+    def insert_table_rows(self, args):
+        doc = self._doc(args["doc_id"])
+        styles = lof.StyleNames(doc)
+        number, table = self._pick_table(doc, args.get("table"))
+        rows, cols = self._dims(table)
+        count, data = self._new_lines_data(args)
         if data:
-            for r, row_values in enumerate(data[:rows]):
-                for c, value in enumerate(row_values[:cols]):
-                    table.getCellByName(_cell_name(r, c)).setString(str(value))
+            if len(data) > count:
+                raise ValueError(f"data has {len(data)} rows but count is {count}")
+            lof.check_table_data(data, width=cols)
+        before, after = args.get("before_row"), args.get("after_row")
+        if before is not None and after is not None:
+            raise ValueError("use before_row or after_row, not both")
+        if after is not None:
+            at = self._check_index(after, rows, "after_row") + 1
+        elif before is not None:
+            at = self._check_index(before, rows, "before_row")
+        else:
+            at = rows  # append
+        try:
+            header_rows = int(table.HeaderRowCount) if table.RepeatHeadline else 0
+        except Exception:
+            header_rows = 0
+        with _undo_group(doc, "lo-mcp: insert table rows"):
+            table.getRows().insertByIndex(at, count)
+            if at >= header_rows:
+                # New rows copy the neighbouring row's format; body rows
+                # must not inherit the header's Table Heading style.
+                self._style_rows(table, styles, at, at + count - 1, heading=False)
+            if data:
+                self._write_block(table, data, at, 0)
+        return {"applied": True, "inserted_rows": list(range(at, at + count)),
+                "table": self._describe_table(doc, number, table)}
 
-        if header:
-            for c in range(cols):
-                cell = table.getCellByName(_cell_name(0, c))
-                cell_cursor = cell.getText().createTextCursor()
-                cell_cursor.gotoStart(False)
-                cell_cursor.gotoEnd(True)
-                cell_cursor.CharWeight = FONT_WEIGHT_BOLD
+    def delete_table_rows(self, args):
+        doc = self._doc(args["doc_id"])
+        number, table = self._pick_table(doc, args.get("table"))
+        rows, _ = self._dims(table)
+        start = self._check_index(args.get("row"), rows, "row")
+        count = lof.check_count(args.get("count"))
+        if start + count > rows:
+            raise ValueError(f"rows {start}-{start + count - 1} don't exist: the table has {rows} rows (0-{rows - 1})")
+        if count == rows:
+            raise ValueError("that would delete every row; use delete_table to remove the table")
+        with _undo_group(doc, "lo-mcp: delete table rows"):
+            table.getRows().removeByIndex(start, count)
+        return {"applied": True, "deleted_rows": list(range(start, start + count)),
+                "table": self._describe_table(doc, number, table)}
 
-        return {"ok": True, "name": table.getName(), "rows": rows, "cols": cols}
+    def insert_table_columns(self, args):
+        doc = self._doc(args["doc_id"])
+        number, table = self._pick_table(doc, args.get("table"))
+        rows, cols = self._dims(table)
+        data = args.get("data")
+        if data is not None:
+            # data is given per column: [[top, ..., bottom], ...]
+            data, height = lof.check_table_data(data)
+            if not data:
+                raise ValueError("data must contain at least one column")
+            if height > rows:
+                raise ValueError(f"data has a column of {height} values but the table has {rows} rows")
+        count = args.get("count")
+        count = lof.check_count(len(data) if count is None and data else count)
+        if data and len(data) > count:
+            raise ValueError(f"data has {len(data)} columns but count is {count}")
+        if cols + count > lof.MAX_TABLE_COLUMNS:
+            raise ValueError(f"a table can have at most {lof.MAX_TABLE_COLUMNS} columns")
+        before, after = args.get("before_column"), args.get("after_column")
+        if before is not None and after is not None:
+            raise ValueError("use before_column or after_column, not both")
+        if after is not None:
+            at = self._column_index(table, after, "after_column") + 1
+        elif before is not None:
+            at = self._column_index(table, before, "before_column")
+        else:
+            at = cols  # append
+        if self._is_irregular(table):
+            raise ValueError("this table has merged or split cells; Writer can't add columns to it through the API")
+        with _undo_group(doc, "lo-mcp: insert table columns"):
+            table.getColumns().insertByIndex(at, count)
+            if data:
+                for j, column in enumerate(data):
+                    for i, value in enumerate(column):
+                        if value is not None:
+                            self._write_cell(self._cell(table, i, at + j), value)
+        return {"applied": True, "inserted_columns": self._column_names(table)[at:at + count],
+                "table": self._describe_table(doc, number, table)}
+
+    def delete_table_columns(self, args):
+        doc = self._doc(args["doc_id"])
+        number, table = self._pick_table(doc, args.get("table"))
+        _, cols = self._dims(table)
+        start = self._column_index(table, args.get("column"), "column")
+        count = lof.check_count(args.get("count"))
+        if start + count > cols:
+            raise ValueError(f"columns {start}-{start + count - 1} don't exist: the table has {cols} columns (0-{cols - 1})")
+        if count == cols:
+            raise ValueError("that would delete every column; use delete_table to remove the table")
+        if self._is_irregular(table):
+            raise ValueError("this table has merged or split cells; Writer can't remove its columns through the API")
+        names = self._column_names(table)[start:start + count]
+        with _undo_group(doc, "lo-mcp: delete table columns"):
+            table.getColumns().removeByIndex(start, count)
+        return {"applied": True, "deleted_columns": names, "table": self._describe_table(doc, number, table)}
 
     def get_table_cell(self, args):
         doc = self._doc(args["doc_id"])
@@ -2167,11 +2601,65 @@ _OPS = {
         "list_index_marks",
         "insert_index_mark",
         "delete_index_marks",
+        "list_tables",
+        "get_table",
+        "delete_table",
+        "modify_table",
+        "set_table_cells",
+        "insert_table_rows",
+        "delete_table_rows",
+        "insert_table_columns",
+        "delete_table_columns",
     )
 }
 
 _ops_instance = None
 _ops_lock = threading.Lock()
+
+# How long a request waits for LibreOffice's main thread. The MCP client
+# (src/lo_mcp/http_client.py) waits a little longer than this.
+MAIN_THREAD_TIMEOUT = 55
+
+
+class _MainThreadCall(unohelper.Base, XCallback):
+    """Runs a function on LibreOffice's main (GUI) thread.
+
+    The HTTP server lives on its own thread, but on macOS anything that
+    touches windows - loading or closing a document, a view repainting
+    because the text changed - must happen on the main thread: AppKit
+    aborts the whole process otherwise ("unexpectedly quit", seen as an
+    NSException in the display cycle while a request was loading a
+    document). com.sun.star.awt.AsyncCallback posts the call to the main
+    thread's event loop, the same way LibreOffice's own UI code does.
+    """
+
+    def __init__(self, fn):
+        self.fn = fn
+        self.done = threading.Event()
+        self.result = None
+        self.error = None
+
+    def notify(self, data):
+        try:
+            self.result = self.fn()
+        except BaseException as e:  # handed back to the waiting request thread
+            self.error = e
+        finally:
+            self.done.set()
+
+
+def _on_main_thread(ctx, fn, timeout=MAIN_THREAD_TIMEOUT):
+    call = _MainThreadCall(fn)
+    async_callback = ctx.ServiceManager.createInstanceWithContext("com.sun.star.awt.AsyncCallback", ctx)
+    async_callback.addCallback(call, None)
+    if not call.done.wait(timeout):
+        raise TimeoutError(
+            f"LibreOffice didn't run the operation within {timeout}s - it may be busy or showing a "
+            "dialog; close any open dialog and check the document before retrying"
+        )
+    if call.error is not None:
+        raise call.error
+    return call.result
 
 
 class RequestHandler(http.server.BaseHTTPRequestHandler):
@@ -2204,8 +2692,9 @@ class RequestHandler(http.server.BaseHTTPRequestHandler):
             if handler is None:
                 raise ValueError(f"unknown op: {op!r}; known: {sorted(_OPS)}")
             try:
+                ops, args = _ops_instance, req.get("args", {})
                 with _ops_lock:
-                    result = handler(_ops_instance, req.get("args", {}))
+                    result = _on_main_thread(ops.ctx, lambda: handler(ops, args))
             except AmbiguousTarget as amb:
                 result = amb.payload  # not an error: the agent picks an occurrence
             self._respond(200, {"ok": True, "result": result})

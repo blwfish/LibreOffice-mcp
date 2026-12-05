@@ -335,3 +335,38 @@ def test_parse_separator(lof, value, expected):
 ])
 def test_join_gap(lof, before, after, sep, gap):
     assert lof.join_gap(before, after, sep) == gap
+
+
+# ---- tables ------------------------------------------------------------------
+
+@pytest.mark.parametrize("value,expected", [
+    ("testo", "testo"), (12, 12.0), (1.5, 1.5), (None, None), ("", ""),
+    ({"formula": "=sum <A1:A3>"}, {"formula": "sum <A1:A3>"}),
+])
+def test_check_cell_value(lof, value, expected):
+    assert lof.check_cell_value(value, "x") == expected
+
+
+@pytest.mark.parametrize("value", [True, [1], {"formula": ""}, {"formula": "x", "other": 1}, {"text": "x"}])
+def test_check_cell_value_rejects(lof, value):
+    with pytest.raises(ValueError, match="cell value|true/false"):
+        lof.check_cell_value(value, "x")
+
+
+def test_check_table_data(lof):
+    data, width = lof.check_table_data([["a", 1], ["b"]])
+    assert data == [["a", 1.0], ["b"]] and width == 2
+    with pytest.raises(ValueError, match="list of rows"):
+        lof.check_table_data(["a", "b"])
+    with pytest.raises(ValueError, match=r"data\[1\]\[0\]"):
+        lof.check_table_data([["a"], [True]])
+    with pytest.raises(ValueError, match="3 values but the table has 2 columns"):
+        lof.check_table_data([["a", "b", "c"]], width=2)
+
+
+def test_check_count_and_column_letters(lof):
+    assert lof.check_count(None) == 1 and lof.check_count(3) == 3
+    for bad in (0, -1, True, "2"):
+        with pytest.raises(ValueError):
+            lof.check_count(bad)
+    assert lof.column_letters("AB12") == "AB" and lof.column_letters("c3") == "c"

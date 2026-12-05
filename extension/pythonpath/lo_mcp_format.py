@@ -1097,3 +1097,49 @@ def join_gap(before, after, sep):
     if sep == " " and (before[-1].isspace() or after[0].isspace()):
         return ""
     return sep
+
+
+# ---- tables ------------------------------------------------------------------
+
+MAX_TABLE_COLUMNS = 64
+TABLE_HEADING_STYLE = "Table Heading"
+TABLE_CONTENTS_STYLE = "Table Contents"
+
+
+def check_cell_value(value, where):
+    """A cell value: text, a number (stored as a number Writer can
+    calculate with), {"formula": "sum <A1:A3>"}, or None (leave the cell
+    as it is). Returns it normalized."""
+    if value is None or isinstance(value, str):
+        return value
+    if isinstance(value, bool):
+        raise ValueError(f"{where}: true/false is not a cell value; use text or a number")
+    if isinstance(value, (int, float)):
+        return float(value)
+    if isinstance(value, dict) and set(value) == {"formula"} and isinstance(value["formula"], str) and value["formula"].strip():
+        return {"formula": value["formula"].strip().lstrip("=")}
+    raise ValueError(f'{where}: a cell value is text, a number, {{"formula": "..."}} or null, got {value!r}')
+
+
+def check_table_data(data, where="data", width=None):
+    """Validate a 2D list of cell values; returns (rows, widest row)."""
+    if not isinstance(data, list) or not all(isinstance(r, list) for r in data):
+        raise ValueError(f"{where} must be a list of rows, each a list of cell values")
+    out = [[check_cell_value(v, f"{where}[{i}][{j}]") for j, v in enumerate(row)] for i, row in enumerate(data)]
+    widest = max((len(r) for r in out), default=0)
+    if width is not None and widest > width:
+        raise ValueError(f"{where} has a row of {widest} values but the table has {width} columns")
+    return out, widest
+
+
+def check_count(value, what="count"):
+    if value is None:
+        return 1
+    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+        raise ValueError(f"{what} must be a positive integer, got {value!r}")
+    return value
+
+
+def column_letters(cell_name):
+    """'AB12' -> 'AB' (Writer cell names are column letters + 1-based row)."""
+    return cell_name.rstrip("0123456789")

@@ -61,7 +61,8 @@ or the server wasn't started, it says so.
 | Characters | `format_text` |
 | Paragraphs | `format_paragraph`, `set_paragraph_style` |
 | Lists | `set_list`, `modify_list`, `remove_list` |
-| Inserting | `insert_content`, `insert_markdown`, `insert_text`, `insert_table`, `find_and_replace` |
+| Inserting | `insert_content`, `insert_markdown`, `insert_text`, `find_and_replace` |
+| Tables | `list_tables`, `get_table`, `get_table_cell`, `insert_table`, `set_table_cells`, `insert_table_rows`, `delete_table_rows`, `insert_table_columns`, `delete_table_columns`, `modify_table`, `delete_table` |
 | Breaks & paragraphs | `remove_breaks`, `delete_paragraphs` |
 | Footnotes & endnotes | `list_notes`, `insert_note`, `edit_note`, `delete_notes` |
 | Indexes | `list_indexes`, `insert_index`, `modify_index`, `update_indexes`, `delete_index`, `list_index_marks`, `insert_index_mark`, `delete_index_marks` |
@@ -166,6 +167,31 @@ nested `-`/`1.` lists, `>` quotes, fenced code, `---` rules, and
 `\pagebreak`. No Markdown markers end up in the document. Tables and
 images are not converted.
 
+### Tables
+
+Native Writer tables, referred to by name (`Tabella1`, or one given with
+`name=`) or by 1-based number in reading order from `list_tables`; the
+name can be omitted when there's only one. Rows and columns are 0-based
+(negative counts from the end); columns may also be given by letter
+(`"B"`), and single cells by Writer's names (`A1`, `B2`).
+
+- `insert_table` creates a table at the end or at `after_paragraph` /
+  `before_paragraph`, sized by `rows`/`cols` or by `data` (up to 64
+  columns). `header=true` gives the first row the Table Heading style and
+  repeats it on every page.
+- `get_table` returns every cell's text plus any formulas; `list_tables`
+  gives size, column letters, position and a preview.
+- `set_table_cells` writes cells by name and/or a block of values from a
+  `start` cell, keeping their formatting. A value is text, a number
+  (stored as a number), `{"formula": "sum <B2:B4>"}`, or `null` to skip.
+- `insert_table_rows` / `insert_table_columns` add rows or columns at the
+  end or before/after a given one, optionally filled from `data`; new rows
+  take their neighbour's format but never the header style.
+  `delete_table_rows` / `delete_table_columns` remove them. Adding or
+  removing columns isn't possible on tables with merged cells.
+- `modify_table` renames a table or changes its header row; `delete_table`
+  removes it.
+
 ### Paragraph and line breaks — `remove_breaks` / `delete_paragraphs`
 
 `remove_breaks` joins the target's paragraphs into one, exactly like
@@ -220,6 +246,15 @@ Each editing tool call is exactly one entry in Writer's Edit › Undo list
 (named "lo-mcp: …"), however many UNO calls it took. `undo` / `redo` use
 that same stack.
 
+### Threading
+
+Requests arrive on the extension's HTTP thread, but every operation is
+handed to LibreOffice's main thread (`com.sun.star.awt.AsyncCallback`) and
+runs there, one at a time. On macOS, opening, closing or repainting a
+document window from any other thread makes AppKit abort the whole
+application. If LibreOffice is stuck in a dialog, a request gives up after
+55 seconds with an error.
+
 ### Documents opened in the LibreOffice GUI
 
 `list_documents` reflects every Writer document open in the running
@@ -248,9 +283,9 @@ uv run pytest
   `tests/test_markdown.py` run anywhere: they exercise the document
   registry, value parsers, the block planner and the Markdown converter
   against stand-ins for the UNO modules (`tests/conftest.py`).
-- `tests/test_writer_roundtrip.py`, `tests/test_formatting_integration.py`
-  and `tests/test_structure_integration.py` need LibreOffice running with
-  the server started and skip otherwise.
+- `tests/test_writer_roundtrip.py`, `tests/test_formatting_integration.py`,
+  `tests/test_structure_integration.py` and `tests/test_tables_integration.py`
+  need LibreOffice running with the server started and skip otherwise.
   The formatting suite works on copies of `tests/fixtures/sample.odt`
   (regenerate with `uv run python tests/fixtures/make_sample_odt.py`) and
   looks localized style names up via `get_styles`, so it passes whatever

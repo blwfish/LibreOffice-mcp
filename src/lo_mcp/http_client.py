@@ -10,7 +10,7 @@ import urllib.error
 import urllib.request
 
 DEFAULT_URL = "http://127.0.0.1:8794"
-TIMEOUT = 15
+TIMEOUT = 60  # a little longer than the extension's MAIN_THREAD_TIMEOUT
 
 
 class LoMcpError(RuntimeError):

@@ -165,7 +165,7 @@ def test_insert_table_rejects_degenerate_dimensions():
         with pytest.raises(Exception):
             lo.call("insert_table", {"doc_id": doc_id, "rows": 0, "cols": 2})
         with pytest.raises(Exception):
-            lo.call("insert_table", {"doc_id": doc_id, "rows": 2, "cols": 27})
+            lo.call("insert_table", {"doc_id": doc_id, "rows": 2, "cols": 65})
     finally:
         lo.call("close_document", {"doc_id": doc_id, "force": True})
 
