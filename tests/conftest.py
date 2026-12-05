@@ -90,7 +90,7 @@ def _stub_modules():
         "com.sun.star.task": mod("com.sun.star.task", XJobExecutor=type("XJobExecutor", (), {}), XJob=type("XJob", (), {})),
         "com.sun.star.lang": mod("com.sun.star.lang", XServiceInfo=type("XServiceInfo", (), {})),
         "com.sun.star.beans": mod("com.sun.star.beans", PropertyValue=_PropertyValue),
-        "com.sun.star.awt": mod("com.sun.star.awt"),
+        "com.sun.star.awt": mod("com.sun.star.awt", XCallback=type("XCallback", (), {})),
         # FontWeight is a constants group (plain floats), FontSlant an enum.
         "com.sun.star.awt.FontWeight": mod("com.sun.star.awt.FontWeight", BOLD=150.0, NORMAL=100.0),
         "com.sun.star.awt.FontSlant": enum_mod("com.sun.star.awt.FontSlant", "NONE", "ITALIC"),

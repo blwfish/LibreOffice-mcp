@@ -14,6 +14,8 @@ Workflow: list_documents (or doc_id="active" for the document the user is lookin
 -> inspect with get_text / get_paragraph_format / find_text / get_text_format
 -> change with format_text, format_paragraph, set_list / modify_list / remove_list,
 insert_content / insert_markdown. Every change is one undoable step in Writer.
+Tables: list_tables / get_table, insert_table, set_table_cells, insert_table_rows /
+delete_table_rows, insert_table_columns / delete_table_columns, modify_table, delete_table.
 Structure: remove_breaks (join paragraphs / drop line breaks), delete_paragraphs,
 footnotes/endnotes (list_notes, insert_note, edit_note, delete_notes), indexes
 (list_indexes, insert_index, modify_index, update_indexes, delete_index,
@@ -226,25 +228,6 @@ def list_styles(doc_id: str, family: str = "ParagraphStyles") -> dict:
     styles.
     """
     return lo.call("list_styles", {"doc_id": doc_id, "family": family})
-
-
-@mcp.tool()
-def insert_table(
-    doc_id: str,
-    rows: int,
-    cols: int,
-    data: list[list[str]] | None = None,
-    header: bool = False,
-) -> dict:
-    """Insert a table at the end of the document. Supports up to 26 columns.
-
-    data, if given, is a 2D list of row values written into cells (values
-    beyond the table's rows/cols are ignored). header=True bolds row 1.
-    """
-    return lo.call(
-        "insert_table",
-        {"doc_id": doc_id, "rows": rows, "cols": cols, "data": data, "header": header},
-    )
 
 
 @mcp.tool()
@@ -593,6 +576,172 @@ def remove_list(
         "doc_id": doc_id,
         **_target(search, occurrence, regex, match_case, whole_words, selection, paragraph_index, paragraph_end),
     })
+
+
+# --------------------------------------------------------------------------
+# tables
+# --------------------------------------------------------------------------
+
+TableRef = Annotated[
+    str | int | None,
+    Field(description="Which table: its name (e.g. 'Tabella1', as list_tables shows) or its 1-based number "
+                      "in document order. May be omitted when the document has only one table."),
+]
+CellValue = str | float | int | dict[str, str] | None
+TableData = Annotated[
+    list[list[CellValue]] | None,
+    Field(description='Rows of cell values. A value is text, a number (stored as a number Writer can calculate '
+                      'with), {"formula": "sum <B2:B4>"} (Writer formula syntax), or null to leave the cell as it is.'),
+]
+
+
+@mcp.tool()
+def list_tables(doc_id: DocId) -> dict:
+    """List the document's tables in reading order.
+
+    Each has number, name, rows, columns, column_names (the letters used in
+    cell names: A, B, ...), repeat_header / header_rows, after_paragraph
+    (index of the body paragraph just before it; -1 = top of the document)
+    and a preview of the first rows. Rows and columns are 0-based in the
+    other table tools; cell names (A1, B2, ...) are Writer's own.
+    """
+    return lo.call("list_tables", {"doc_id": doc_id})
+
+
+@mcp.tool()
+def get_table(
+    doc_id: DocId,
+    table: TableRef = None,
+    max_rows: Annotated[int, Field(description="Return at most this many rows.")] = 500,
+) -> dict:
+    """Read a whole table: `cells` is a list of rows of cell texts (as displayed;
+    null for a position covered by a merged cell), plus `formulas` by cell name."""
+    return lo.call("get_table", _args(doc_id=doc_id, table=table, max_rows=max_rows))
+
+
+@mcp.tool()
+def insert_table(
+    doc_id: DocId,
+    rows: Annotated[int | None, Field(description="Number of rows (default: from data).")] = None,
+    cols: Annotated[int | None, Field(description="Number of columns, up to 64 (default: from data).")] = None,
+    data: TableData = None,
+    header: Annotated[bool, Field(description="First row is a header: Table Heading style, repeated on every page.")] = False,
+    name: Annotated[str | None, Field(description="Table name (no spaces or dots); default Writer's own (Tabella1, Table1, ...).")] = None,
+    after_paragraph: Annotated[int | None, Field(description="Insert after this paragraph (0-based).")] = None,
+    before_paragraph: Annotated[int | None, Field(description="Insert before this paragraph (0-based); 0 = top of the document.")] = None,
+) -> dict:
+    """Create a native Writer table, at the end of the document or at a given paragraph.
+
+    Give rows/cols, or just data (its size sets the table's). Values beyond
+    rows/cols are ignored. Returns the table as list_tables describes it.
+    One undo step.
+    """
+    return lo.call("insert_table", _args(doc_id=doc_id, rows=rows, cols=cols, data=data, header=header or None,
+                                         name=name, after_paragraph=after_paragraph,
+                                         before_paragraph=before_paragraph))
+
+
+@mcp.tool()
+def set_table_cells(
+    doc_id: DocId,
+    table: TableRef = None,
+    cells: Annotated[dict[str, CellValue] | None, Field(
+        description='Values by cell name, e.g. {"B2": "testo", "C3": 12, "C5": {"formula": "sum <C2:C4>"}}.')] = None,
+    values: TableData = None,
+    start: Annotated[str, Field(description="With values: cell where the block's top-left value goes.")] = "A1",
+) -> dict:
+    """Change the contents of existing cells: individual cells by name, and/or a
+    rectangular block of values written from `start`.
+
+    The cells' formatting is kept. Writing outside the table is refused:
+    add rows or columns first with insert_table_rows / insert_table_columns.
+    """
+    return lo.call("set_table_cells", _args(doc_id=doc_id, table=table, cells=cells, values=values,
+                                            start=start if values is not None else None))
+
+
+@mcp.tool()
+def insert_table_rows(
+    doc_id: DocId,
+    table: TableRef = None,
+    before_row: Annotated[int | None, Field(description="Insert before this row (0-based; negative from the end).")] = None,
+    after_row: Annotated[int | None, Field(description="Insert after this row (0-based; -1 = after the last).")] = None,
+    count: Annotated[int | None, Field(description="How many rows (default: len(data), or 1).")] = None,
+    data: TableData = None,
+) -> dict:
+    """Add rows to an existing table - appended at the bottom unless before_row/after_row is given.
+
+    New rows take the format of the neighbouring row (but never the
+    header's style), and are filled from data if given (one list per row).
+    """
+    return lo.call("insert_table_rows", _args(doc_id=doc_id, table=table, before_row=before_row,
+                                              after_row=after_row, count=count, data=data))
+
+
+@mcp.tool()
+def delete_table_rows(
+    doc_id: DocId,
+    row: Annotated[int, Field(description="First row to delete (0-based; negative counts from the end).")],
+    table: TableRef = None,
+    count: Annotated[int, Field(description="How many consecutive rows.")] = 1,
+) -> dict:
+    """Delete rows from a table (use delete_table to remove the whole table)."""
+    return lo.call("delete_table_rows", _args(doc_id=doc_id, table=table, row=row, count=count))
+
+
+ColumnRef = int | str
+
+
+@mcp.tool()
+def insert_table_columns(
+    doc_id: DocId,
+    table: TableRef = None,
+    before_column: Annotated[ColumnRef | None, Field(description="Insert before this column: 0-based number or letter ('B').")] = None,
+    after_column: Annotated[ColumnRef | None, Field(description="Insert after this column: 0-based number or letter.")] = None,
+    count: Annotated[int | None, Field(description="How many columns (default: len(data), or 1).")] = None,
+    data: Annotated[list[list[CellValue]] | None, Field(
+        description="Values per NEW COLUMN, top to bottom: [[header, row1, row2, ...], ...]. "
+                    "Same value types as insert_table.")] = None,
+) -> dict:
+    """Add columns to an existing table - appended at the right unless before_column/after_column is given.
+
+    The table keeps its width: Writer narrows the columns to make room.
+    Not possible on tables with merged or split cells.
+    """
+    return lo.call("insert_table_columns", _args(doc_id=doc_id, table=table, before_column=before_column,
+                                                 after_column=after_column, count=count, data=data))
+
+
+@mcp.tool()
+def delete_table_columns(
+    doc_id: DocId,
+    column: Annotated[ColumnRef, Field(description="First column to delete: 0-based number (negative from the end) or letter ('B').")],
+    table: TableRef = None,
+    count: Annotated[int, Field(description="How many consecutive columns.")] = 1,
+) -> dict:
+    """Delete columns from a table. Not possible on tables with merged or split cells."""
+    return lo.call("delete_table_columns", _args(doc_id=doc_id, table=table, column=column, count=count))
+
+
+@mcp.tool()
+def modify_table(
+    doc_id: DocId,
+    table: TableRef = None,
+    name: Annotated[str | None, Field(description="New table name (no spaces or dots).")] = None,
+    header: Annotated[bool | None, Field(description="true: first row gets the Table Heading style; false: Table Contents.")] = None,
+    repeat_header: Annotated[bool | int | None, Field(
+        description="Repeat the first row (true), the first N rows (a number) or none (false) on every page.")] = None,
+) -> dict:
+    """Rename a table or change its header row. To change contents use set_table_cells; for
+    character/paragraph formatting of cell text use format_text / format_paragraph with search."""
+    return lo.call("modify_table", _args(doc_id=doc_id, table=table, name=name, header=header,
+                                         repeat_header=repeat_header))
+
+
+@mcp.tool()
+def delete_table(doc_id: DocId, table: TableRef = None) -> dict:
+    """Delete a whole table and its contents."""
+    return lo.call("delete_table", _args(doc_id=doc_id, table=table))
 
 
 # --------------------------------------------------------------------------
